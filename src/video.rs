@@ -14,6 +14,8 @@ use nanocodec::{
 use tokio::sync::mpsc;
 use zune_jpeg::JpegDecoder;
 use zune_jpeg::zune_core::bytestream::ZCursor;
+use zune_jpeg::zune_core::colorspace::ColorSpace;
+use zune_jpeg::zune_core::options::DecoderOptions;
 
 use crate::tier::{TierProfile, VideoEncoderPreset};
 
@@ -138,14 +140,34 @@ impl Av2Encoder {
         tier: &TierProfile,
         fps: u32,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::new_for_tier_sized(tier, tier.video_width, tier.video_height, fps)
+    }
+
+    pub fn new_for_tier_sized(
+        tier: &TierProfile,
+        width: usize,
+        height: usize,
+        fps: u32,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let (params, block_log2) = match tier.video_preset {
             VideoEncoderPreset::DialupExhaustive => (Self::dialup_exhaustive_params()?, 3),
-            VideoEncoderPreset::Standard(name) => (preset_params(Codec::Av2, 1, name)?, 4),
+            VideoEncoderPreset::Standard(name) => {
+                let mut params = preset_params(Codec::Av2, 1, name)?;
+                if name == "faster" {
+                    // Disable the least cost-effective tools on broadband tiers (`2m`/`8m`/`50m`)
+                    // while keeping `cdef` and `block_log2: 4` intact.
+                    params.set("av2.tcq", 0.0);
+                    params.set("av2.flex_mv", 0.0);
+                    params.set("decision.subpel_walk", 0.0);
+                    params.set("layers.count", 1.0);
+                }
+                (params, 4)
+            }
         };
         let config = EncoderConfig {
             codec: Codec::Av2,
-            width: tier.video_width,
-            height: tier.video_height,
+            width,
+            height,
             frame_rate: FrameRate {
                 num: fps.max(1),
                 den: 1,
@@ -162,8 +184,8 @@ impl Av2Encoder {
         encoder.set_rate_control(rc_config(tier.initial_video_bitrate_bps, RC_BUFFER_MS))?;
         Ok(Self {
             encoder,
-            width: tier.video_width,
-            height: tier.video_height,
+            width,
+            height,
             buffer_ms: RC_BUFFER_MS,
             min_bitrate_bps: tier.min_video_bitrate_bps,
             max_bitrate_bps: tier.max_video_bitrate_bps,
@@ -316,6 +338,202 @@ impl Default for Av2Decoder {
     }
 }
 
+/// Command sent to the dedicated [`VideoEncoderWorker`] OS thread.
+pub enum VideoEncodeCmd {
+    Frame {
+        frame: Yuv420Frame,
+        timestamp_us: i64,
+    },
+    RequestKeyframe,
+    SetBitrate(u64),
+}
+
+/// Dedicated OS thread owning [`Av2Encoder`] so encoding never stalls the UDP/audio loop.
+pub struct VideoEncoderWorker {
+    pub cmd_tx: std::sync::mpsc::Sender<VideoEncodeCmd>,
+    pub pkt_rx: mpsc::Receiver<EncodedPacket>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl VideoEncoderWorker {
+    pub fn shutdown(mut self) {
+        drop(self.cmd_tx);
+        drop(self.pkt_rx);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Spawns the dedicated AV2 encoder thread for `tier` at `fps`.
+pub fn spawn_video_encoder_worker(
+    tier: TierProfile,
+    fps: u32,
+) -> Result<VideoEncoderWorker, Box<dyn std::error::Error + Send + Sync>> {
+    let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<VideoEncodeCmd>();
+    let (pkt_tx, pkt_rx) = mpsc::channel::<EncodedPacket>(4);
+    let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+
+    let handle = std::thread::Builder::new()
+        .name("av2-encoder".into())
+        .spawn(move || {
+            let mut encoder = match Av2Encoder::new_for_tier(&tier, fps) {
+                Ok(enc) => {
+                    let _ = init_tx.send(Ok(()));
+                    enc
+                }
+                Err(e) => {
+                    let _ = init_tx.send(Err(e.to_string()));
+                    return;
+                }
+            };
+
+            let mut current_bitrate_bps = tier.initial_video_bitrate_bps;
+            while let Ok(first) = cmd_rx.recv() {
+                let mut latest_frame: Option<(Yuv420Frame, i64)> = None;
+                match first {
+                    VideoEncodeCmd::Frame {
+                        frame,
+                        timestamp_us,
+                    } => latest_frame = Some((frame, timestamp_us)),
+                    VideoEncodeCmd::RequestKeyframe => encoder.request_keyframe(),
+                    VideoEncodeCmd::SetBitrate(bps) => {
+                        current_bitrate_bps = bps;
+                        let _ = encoder.set_target_bitrate(bps);
+                    }
+                }
+                // Drain queued commands so we apply all control updates and encode only the newest frame.
+                while let Ok(cmd) = cmd_rx.try_recv() {
+                    match cmd {
+                        VideoEncodeCmd::Frame {
+                            frame,
+                            timestamp_us,
+                        } => latest_frame = Some((frame, timestamp_us)),
+                        VideoEncodeCmd::RequestKeyframe => encoder.request_keyframe(),
+                        VideoEncodeCmd::SetBitrate(bps) => {
+                            current_bitrate_bps = bps;
+                            let _ = encoder.set_target_bitrate(bps);
+                        }
+                    }
+                }
+                if let Some((frame, ts_us)) = latest_frame {
+                    if frame.width != encoder.width || frame.height != encoder.height {
+                        if let Ok(mut resized) =
+                            Av2Encoder::new_for_tier_sized(&tier, frame.width, frame.height, fps)
+                        {
+                            let _ = resized.set_target_bitrate(current_bitrate_bps);
+                            encoder = resized;
+                        } else {
+                            let _ = pkt_tx.blocking_send(EncodedPacket {
+                                data: Vec::new(),
+                                is_keyframe: false,
+                            });
+                            continue;
+                        }
+                    }
+                    let pkt = encoder.encode_at(&frame, ts_us).unwrap_or(EncodedPacket {
+                        data: Vec::new(),
+                        is_keyframe: false,
+                    });
+                    if pkt_tx.blocking_send(pkt).is_err() {
+                        break;
+                    }
+                }
+            }
+        })?;
+
+    match init_rx.recv() {
+        Ok(Ok(())) => Ok(VideoEncoderWorker {
+            cmd_tx,
+            pkt_rx,
+            handle: Some(handle),
+        }),
+        Ok(Err(e)) => {
+            let _ = handle.join();
+            Err(e.into())
+        }
+        Err(_) => {
+            let _ = handle.join();
+            Err("AV2 encoder thread exited during initialization".into())
+        }
+    }
+}
+
+/// Decoded-frame job submitted to the dedicated [`VideoDecoderWorker`] OS thread.
+pub struct VideoDecodeJob {
+    pub data: Vec<u8>,
+    pub is_keyframe: bool,
+}
+
+/// Result reported back to the call loop after decoding a frame on the decoder thread.
+pub enum VideoDecodeOutcome {
+    Decoded { is_keyframe: bool },
+    DecodeError,
+}
+
+/// Dedicated OS thread owning [`Av2Decoder`] so decoding never stalls the UDP/audio loop.
+pub struct VideoDecoderWorker {
+    pub job_tx: mpsc::Sender<VideoDecodeJob>,
+    pub outcome_rx: mpsc::Receiver<VideoDecodeOutcome>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl VideoDecoderWorker {
+    pub fn shutdown(mut self) {
+        drop(self.job_tx);
+        drop(self.outcome_rx);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Spawns the dedicated AV2 decoder thread pushing decoded frames directly to `frame_tx`.
+pub fn spawn_video_decoder_worker(
+    frame_tx: mpsc::Sender<Yuv420Frame>,
+) -> Result<VideoDecoderWorker, Box<dyn std::error::Error + Send + Sync>> {
+    let (job_tx, mut job_rx) = mpsc::channel::<VideoDecodeJob>(16);
+    let (outcome_tx, outcome_rx) = mpsc::channel::<VideoDecodeOutcome>(16);
+
+    let handle = std::thread::Builder::new()
+        .name("av2-decoder".into())
+        .spawn(move || {
+            let mut decoder = Av2Decoder::new();
+            while let Some(job) = job_rx.blocking_recv() {
+                match decoder.decode(&job.data) {
+                    Ok(pic) => {
+                        let _ = frame_tx.try_send(pic);
+                        if outcome_tx
+                            .blocking_send(VideoDecodeOutcome::Decoded {
+                                is_keyframe: job.is_keyframe,
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        if job.is_keyframe {
+                            decoder = Av2Decoder::new();
+                        }
+                        if outcome_tx
+                            .blocking_send(VideoDecodeOutcome::DecodeError)
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+        })?;
+
+    Ok(VideoDecoderWorker {
+        job_tx,
+        outcome_rx,
+        handle: Some(handle),
+    })
+}
+
 /// Generates a synthetic talking-head YUV420 frame:
 /// static textured background (tests skip blocks) + gently swaying head & moving mouth.
 pub fn generate_talking_head_frame(
@@ -404,8 +622,62 @@ pub fn generate_talking_head_frame(
     frame
 }
 
+/// Clamps a capture output target to never upscale above the camera's native `(src_w, src_h)`
+/// while never exceeding the tier's ceiling `(max_w, max_h)`.
+pub fn clamp_capture_target(
+    src_w: usize,
+    src_h: usize,
+    max_w: usize,
+    max_h: usize,
+) -> (usize, usize) {
+    if src_w <= max_w && src_h <= max_h {
+        ((src_w & !1).max(2), (src_h & !1).max(2))
+    } else if src_w > max_w && src_h > max_h {
+        ((max_w & !1).max(2), (max_h & !1).max(2))
+    } else if src_w.saturating_mul(max_h) > max_w.saturating_mul(src_h) {
+        let w = (max_w & !1).max(2);
+        let h = ((src_h.saturating_mul(max_w)) / src_w.max(1) & !1).max(2);
+        (w, h)
+    } else {
+        let h = (max_h & !1).max(2);
+        let w = ((src_w.saturating_mul(max_h)) / src_h.max(1) & !1).max(2);
+        (w, h)
+    }
+}
+
+/// Computes an even-aligned center-crop rectangle `(crop_x, crop_y, crop_w, crop_h)` inside
+/// `(src_w, src_h)` matching the aspect ratio of `(dst_w, dst_h)` so scaling never stretches.
+pub fn aspect_center_crop_rect(
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+) -> (usize, usize, usize, usize) {
+    if src_w < 2 || src_h < 2 || dst_w == 0 || dst_h == 0 {
+        return (0, 0, src_w, src_h);
+    }
+    let lhs = src_w.saturating_mul(dst_h);
+    let rhs = dst_w.saturating_mul(src_h);
+    if lhs > rhs {
+        // Source is wider than target (e.g. 16:9 webcam -> 4:3 target): crop left/right.
+        let crop_w = ((src_h.saturating_mul(dst_w)) / dst_h).min(src_w) & !1;
+        let crop_w = crop_w.max(2).min(src_w);
+        let crop_x = ((src_w - crop_w) / 2) & !1;
+        (crop_x, 0, crop_w, src_h)
+    } else if lhs < rhs {
+        // Source is taller than target (e.g. 4:3 webcam -> 16:9 target): crop top/bottom.
+        let crop_h = ((src_w.saturating_mul(dst_h)) / dst_w).min(src_h) & !1;
+        let crop_h = crop_h.max(2).min(src_h);
+        let crop_y = ((src_h - crop_h) / 2) & !1;
+        (0, crop_y, src_w, crop_h)
+    } else {
+        (0, 0, src_w, src_h)
+    }
+}
+
 /// Area-averaging (box filter) downscale from packed 4:2:2 (`YUYV` or `UYVY`, 2 B/px)
 /// to planar 8-bit YUV 4:2:0.
+#[allow(clippy::too_many_arguments)]
 fn packed_422_to_yuv420_scaled(
     src: &[u8],
     src_w: usize,
@@ -414,6 +686,7 @@ fn packed_422_to_yuv420_scaled(
     dst_w: usize,
     dst_h: usize,
     uyvy: bool,
+    preserve_aspect: bool,
 ) -> Yuv420Frame {
     let mut out = Yuv420Frame::new(dst_w, dst_h);
     let y_len = dst_w * dst_h;
@@ -421,13 +694,44 @@ fn packed_422_to_yuv420_scaled(
     let uv_h = dst_h / 2;
     let stride = row_stride.max(src_w * 2);
     let (y0_off, u_off, y1_off, v_off) = if uyvy { (1, 0, 3, 2) } else { (0, 1, 2, 3) };
+    let (cx, cy, cw, ch) = if preserve_aspect {
+        aspect_center_crop_rect(src_w, src_h, dst_w, dst_h)
+    } else {
+        (0, 0, src_w, src_h)
+    };
+
+    if (cx, cy, cw, ch) == (0, 0, dst_w, dst_h) && src.len() >= src_h.saturating_mul(stride) {
+        for dy in 0..dst_h {
+            let row_off = dy * stride;
+            let dst_row = dy * dst_w;
+            for x in (0..dst_w).step_by(2) {
+                let off = row_off + x * 2;
+                out.data[dst_row + x] = src[off + y0_off];
+                out.data[dst_row + x + 1] = src[off + y1_off];
+            }
+        }
+        for uy in 0..uv_h {
+            let r0 = (uy * 2) * stride;
+            let r1 = (uy * 2 + 1) * stride;
+            let u_dst = y_len + uy * uv_w;
+            let v_dst = u_dst + uv_w * uv_h;
+            for ux in 0..uv_w {
+                let off = ux * 4;
+                let u_val = (src[r0 + off + u_off] as u16 + src[r1 + off + u_off] as u16 + 1) >> 1;
+                let v_val = (src[r0 + off + v_off] as u16 + src[r1 + off + v_off] as u16 + 1) >> 1;
+                out.data[u_dst + ux] = u_val as u8;
+                out.data[v_dst + ux] = v_val as u8;
+            }
+        }
+        return out;
+    }
 
     for dy in 0..dst_h {
-        let sy0 = (dy * src_h) / dst_h;
-        let sy1 = (((dy + 1) * src_h) / dst_h).max(sy0 + 1).min(src_h);
+        let sy0 = cy + (dy * ch) / dst_h;
+        let sy1 = (cy + ((dy + 1) * ch) / dst_h).max(sy0 + 1).min(cy + ch);
         for dx in 0..dst_w {
-            let sx0 = (dx * src_w) / dst_w;
-            let sx1 = (((dx + 1) * src_w) / dst_w).max(sx0 + 1).min(src_w);
+            let sx0 = cx + (dx * cw) / dst_w;
+            let sx1 = (cx + ((dx + 1) * cw) / dst_w).max(sx0 + 1).min(cx + cw);
             let mut sum = 0u32;
             let mut count = 0u32;
             for sy in sy0..sy1 {
@@ -444,11 +748,11 @@ fn packed_422_to_yuv420_scaled(
     }
 
     for uy in 0..uv_h {
-        let sy0 = (uy * src_h) / uv_h;
-        let sy1 = (((uy + 1) * src_h) / uv_h).max(sy0 + 1).min(src_h);
+        let sy0 = cy + (uy * ch) / uv_h;
+        let sy1 = (cy + ((uy + 1) * ch) / uv_h).max(sy0 + 1).min(cy + ch);
         for ux in 0..uv_w {
-            let sx0 = (ux * src_w) / uv_w;
-            let sx1 = (((ux + 1) * src_w) / uv_w).max(sx0 + 1).min(src_w);
+            let sx0 = cx + (ux * cw) / uv_w;
+            let sx1 = (cx + ((ux + 1) * cw) / uv_w).max(sx0 + 1).min(cx + cw);
             let mut u_sum = 0u32;
             let mut v_sum = 0u32;
             let mut count = 0u32;
@@ -481,7 +785,7 @@ pub fn yuyv_to_yuv420_scaled(
     dst_w: usize,
     dst_h: usize,
 ) -> Yuv420Frame {
-    packed_422_to_yuv420_scaled(src, src_w, src_h, src_w * 2, dst_w, dst_h, false)
+    packed_422_to_yuv420_scaled(src, src_w, src_h, src_w * 2, dst_w, dst_h, false, false)
 }
 
 /// Area-averaging (box filter) downscale from packed `UYVY` (`U Y0 V Y1`, 2 B/px)
@@ -494,7 +798,7 @@ pub fn uyvy_to_yuv420_scaled(
     dst_w: usize,
     dst_h: usize,
 ) -> Yuv420Frame {
-    packed_422_to_yuv420_scaled(src, src_w, src_h, src_w * 2, dst_w, dst_h, true)
+    packed_422_to_yuv420_scaled(src, src_w, src_h, src_w * 2, dst_w, dst_h, true, false)
 }
 
 /// Area-averaging (box filter) downscale from semi-planar `NV12` (`Y` plane followed by
@@ -506,6 +810,7 @@ fn nv12_to_yuv420_scaled_stride(
     row_stride: usize,
     dst_w: usize,
     dst_h: usize,
+    preserve_aspect: bool,
 ) -> Yuv420Frame {
     let mut out = Yuv420Frame::new(dst_w, dst_h);
     let y_len = dst_w * dst_h;
@@ -515,13 +820,42 @@ fn nv12_to_yuv420_scaled_stride(
     let src_uv_w = src_w / 2;
     let src_uv_h = src_h / 2;
     let uv_base = y_stride * src_h;
+    let (cx, cy, cw, ch) = if preserve_aspect {
+        aspect_center_crop_rect(src_w, src_h, dst_w, dst_h)
+    } else {
+        (0, 0, src_w, src_h)
+    };
+    let cux = cx / 2;
+    let cuy = cy / 2;
+    let cuw = cw / 2;
+    let cuh = ch / 2;
+
+    if (cx, cy, cw, ch) == (0, 0, dst_w, dst_h)
+        && src.len() >= uv_base.saturating_add(src_uv_h.saturating_mul(y_stride))
+    {
+        for dy in 0..dst_h {
+            let src_row = dy * y_stride;
+            let dst_row = dy * dst_w;
+            out.data[dst_row..dst_row + dst_w].copy_from_slice(&src[src_row..src_row + dst_w]);
+        }
+        for uy in 0..uv_h {
+            let src_row = uv_base + uy * y_stride;
+            let u_dst = y_len + uy * uv_w;
+            let v_dst = u_dst + uv_w * uv_h;
+            for ux in 0..uv_w {
+                out.data[u_dst + ux] = src[src_row + ux * 2];
+                out.data[v_dst + ux] = src[src_row + ux * 2 + 1];
+            }
+        }
+        return out;
+    }
 
     for dy in 0..dst_h {
-        let sy0 = (dy * src_h) / dst_h;
-        let sy1 = (((dy + 1) * src_h) / dst_h).max(sy0 + 1).min(src_h);
+        let sy0 = cy + (dy * ch) / dst_h;
+        let sy1 = (cy + ((dy + 1) * ch) / dst_h).max(sy0 + 1).min(cy + ch);
         for dx in 0..dst_w {
-            let sx0 = (dx * src_w) / dst_w;
-            let sx1 = (((dx + 1) * src_w) / dst_w).max(sx0 + 1).min(src_w);
+            let sx0 = cx + (dx * cw) / dst_w;
+            let sx1 = (cx + ((dx + 1) * cw) / dst_w).max(sx0 + 1).min(cx + cw);
             let mut sum = 0u32;
             let mut count = 0u32;
             for sy in sy0..sy1 {
@@ -535,13 +869,13 @@ fn nv12_to_yuv420_scaled_stride(
         }
     }
 
-    if src_uv_w > 0 && src_uv_h > 0 {
+    if src_uv_w > 0 && src_uv_h > 0 && cuw > 0 && cuh > 0 {
         for uy in 0..uv_h {
-            let sy0 = (uy * src_uv_h) / uv_h;
-            let sy1 = (((uy + 1) * src_uv_h) / uv_h).max(sy0 + 1).min(src_uv_h);
+            let sy0 = cuy + (uy * cuh) / uv_h;
+            let sy1 = (cuy + ((uy + 1) * cuh) / uv_h).max(sy0 + 1).min(cuy + cuh);
             for ux in 0..uv_w {
-                let sx0 = (ux * src_uv_w) / uv_w;
-                let sx1 = (((ux + 1) * src_uv_w) / uv_w).max(sx0 + 1).min(src_uv_w);
+                let sx0 = cux + (ux * cuw) / uv_w;
+                let sx1 = (cux + ((ux + 1) * cuw) / uv_w).max(sx0 + 1).min(cux + cuw);
                 let mut u_sum = 0u32;
                 let mut v_sum = 0u32;
                 let mut count = 0u32;
@@ -573,11 +907,12 @@ pub fn nv12_to_yuv420_scaled(
     dst_w: usize,
     dst_h: usize,
 ) -> Yuv420Frame {
-    nv12_to_yuv420_scaled_stride(src, src_w, src_h, src_w, dst_w, dst_h)
+    nv12_to_yuv420_scaled_stride(src, src_w, src_h, src_w, dst_w, dst_h, false)
 }
 
 /// Area-averaging (box filter) downscale from planar 4:2:0 (`YU12`/`I420` or `YV12`)
 /// with explicit luma row stride to planar 8-bit YUV 4:2:0.
+#[allow(clippy::too_many_arguments)]
 fn yuv420p_to_yuv420_scaled_stride(
     src: &[u8],
     src_w: usize,
@@ -586,6 +921,7 @@ fn yuv420p_to_yuv420_scaled_stride(
     dst_w: usize,
     dst_h: usize,
     swap_uv: bool,
+    preserve_aspect: bool,
 ) -> Yuv420Frame {
     let mut out = Yuv420Frame::new(dst_w, dst_h);
     let y_len = dst_w * dst_h;
@@ -602,13 +938,43 @@ fn yuv420p_to_yuv420_scaled_stride(
     } else {
         (plane1_base, plane2_base)
     };
+    let (cx, cy, cw, ch) = if preserve_aspect {
+        aspect_center_crop_rect(src_w, src_h, dst_w, dst_h)
+    } else {
+        (0, 0, src_w, src_h)
+    };
+    let cux = cx / 2;
+    let cuy = cy / 2;
+    let cuw = cw / 2;
+    let cuh = ch / 2;
+
+    if (cx, cy, cw, ch) == (0, 0, dst_w, dst_h)
+        && src.len() >= plane2_base.saturating_add(src_uv_h.saturating_mul(uv_stride))
+    {
+        for dy in 0..dst_h {
+            let src_row = dy * y_stride;
+            let dst_row = dy * dst_w;
+            out.data[dst_row..dst_row + dst_w].copy_from_slice(&src[src_row..src_row + dst_w]);
+        }
+        let u_dst_base = y_len;
+        let v_dst_base = y_len + uv_w * uv_h;
+        for uy in 0..uv_h {
+            let src_row = uy * uv_stride;
+            let dst_row = uy * uv_w;
+            out.data[u_dst_base + dst_row..u_dst_base + dst_row + uv_w]
+                .copy_from_slice(&src[u_base + src_row..u_base + src_row + uv_w]);
+            out.data[v_dst_base + dst_row..v_dst_base + dst_row + uv_w]
+                .copy_from_slice(&src[v_base + src_row..v_base + src_row + uv_w]);
+        }
+        return out;
+    }
 
     for dy in 0..dst_h {
-        let sy0 = (dy * src_h) / dst_h;
-        let sy1 = (((dy + 1) * src_h) / dst_h).max(sy0 + 1).min(src_h);
+        let sy0 = cy + (dy * ch) / dst_h;
+        let sy1 = (cy + ((dy + 1) * ch) / dst_h).max(sy0 + 1).min(cy + ch);
         for dx in 0..dst_w {
-            let sx0 = (dx * src_w) / dst_w;
-            let sx1 = (((dx + 1) * src_w) / dst_w).max(sx0 + 1).min(src_w);
+            let sx0 = cx + (dx * cw) / dst_w;
+            let sx1 = (cx + ((dx + 1) * cw) / dst_w).max(sx0 + 1).min(cx + cw);
             let mut sum = 0u32;
             let mut count = 0u32;
             for sy in sy0..sy1 {
@@ -622,13 +988,13 @@ fn yuv420p_to_yuv420_scaled_stride(
         }
     }
 
-    if src_uv_w > 0 && src_uv_h > 0 {
+    if src_uv_w > 0 && src_uv_h > 0 && cuw > 0 && cuh > 0 {
         for uy in 0..uv_h {
-            let sy0 = (uy * src_uv_h) / uv_h;
-            let sy1 = (((uy + 1) * src_uv_h) / uv_h).max(sy0 + 1).min(src_uv_h);
+            let sy0 = cuy + (uy * cuh) / uv_h;
+            let sy1 = (cuy + ((uy + 1) * cuh) / uv_h).max(sy0 + 1).min(cuy + cuh);
             for ux in 0..uv_w {
-                let sx0 = (ux * src_uv_w) / uv_w;
-                let sx1 = (((ux + 1) * src_uv_w) / uv_w).max(sx0 + 1).min(src_uv_w);
+                let sx0 = cux + (ux * cuw) / uv_w;
+                let sx1 = (cux + ((ux + 1) * cuw) / uv_w).max(sx0 + 1).min(cux + cuw);
                 let mut u_sum = 0u32;
                 let mut v_sum = 0u32;
                 let mut count = 0u32;
@@ -659,7 +1025,7 @@ pub fn yu12_to_yuv420_scaled(
     dst_w: usize,
     dst_h: usize,
 ) -> Yuv420Frame {
-    yuv420p_to_yuv420_scaled_stride(src, src_w, src_h, src_w, dst_w, dst_h, false)
+    yuv420p_to_yuv420_scaled_stride(src, src_w, src_h, src_w, dst_w, dst_h, false, false)
 }
 
 /// Area-averaging (box filter) downscale from planar `YV12` (Y, V, U) to YUV 4:2:0.
@@ -671,10 +1037,11 @@ pub fn yv12_to_yuv420_scaled(
     dst_w: usize,
     dst_h: usize,
 ) -> Yuv420Frame {
-    yuv420p_to_yuv420_scaled_stride(src, src_w, src_h, src_w, dst_w, dst_h, true)
+    yuv420p_to_yuv420_scaled_stride(src, src_w, src_h, src_w, dst_w, dst_h, true, false)
 }
 
 /// Area-averaging (box filter) downscale + BT.601 RGB24/BGR24 -> planar 8-bit YUV 4:2:0.
+#[allow(clippy::too_many_arguments)]
 fn rgb_or_bgr24_to_yuv420_scaled(
     src: &[u8],
     src_w: usize,
@@ -683,6 +1050,7 @@ fn rgb_or_bgr24_to_yuv420_scaled(
     dst_w: usize,
     dst_h: usize,
     bgr: bool,
+    preserve_aspect: bool,
 ) -> Yuv420Frame {
     let mut out = Yuv420Frame::new(dst_w, dst_h);
     let y_len = dst_w * dst_h;
@@ -690,62 +1058,216 @@ fn rgb_or_bgr24_to_yuv420_scaled(
     let uv_h = dst_h / 2;
     let stride = row_stride.max(src_w * 3);
     let (r_off, b_off) = if bgr { (2, 0) } else { (0, 2) };
+    let (cx, cy, cw, ch) = if preserve_aspect {
+        aspect_center_crop_rect(src_w, src_h, dst_w, dst_h)
+    } else {
+        (0, 0, src_w, src_h)
+    };
+
+    if (cx, cy, cw, ch) == (0, 0, dst_w, dst_h) && src.len() >= src_h.saturating_mul(stride) {
+        let u_dst_base = y_len;
+        let v_dst_base = y_len + uv_w * uv_h;
+        for uy in 0..uv_h {
+            let r0 = (uy * 2) * stride;
+            let r1 = (uy * 2 + 1) * stride;
+            let y0_row = (uy * 2) * dst_w;
+            let y1_row = (uy * 2 + 1) * dst_w;
+            let uv_row = uy * uv_w;
+            for ux in 0..uv_w {
+                let x = ux * 2;
+                let p00 = r0 + x * 3;
+                let p10 = p00 + 3;
+                let p01 = r1 + x * 3;
+                let p11 = p01 + 3;
+
+                let (r00, g00, b00) = (src[p00 + r_off] as i32, src[p00 + 1] as i32, src[p00 + b_off] as i32);
+                let (r10, g10, b10) = (src[p10 + r_off] as i32, src[p10 + 1] as i32, src[p10 + b_off] as i32);
+                let (r01, g01, b01) = (src[p01 + r_off] as i32, src[p01 + 1] as i32, src[p01 + b_off] as i32);
+                let (r11, g11, b11) = (src[p11 + r_off] as i32, src[p11 + 1] as i32, src[p11 + b_off] as i32);
+
+                out.data[y0_row + x] = (((66 * r00 + 129 * g00 + 25 * b00 + 128) >> 8) + 16).clamp(0, 255) as u8;
+                out.data[y0_row + x + 1] = (((66 * r10 + 129 * g10 + 25 * b10 + 128) >> 8) + 16).clamp(0, 255) as u8;
+                out.data[y1_row + x] = (((66 * r01 + 129 * g01 + 25 * b01 + 128) >> 8) + 16).clamp(0, 255) as u8;
+                out.data[y1_row + x + 1] = (((66 * r11 + 129 * g11 + 25 * b11 + 128) >> 8) + 16).clamp(0, 255) as u8;
+
+                let r = (r00 + r10 + r01 + r11 + 2) >> 2;
+                let g = (g00 + g10 + g01 + g11 + 2) >> 2;
+                let b = (b00 + b10 + b01 + b11 + 2) >> 2;
+                out.data[u_dst_base + uv_row + ux] =
+                    (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
+                out.data[v_dst_base + uv_row + ux] =
+                    (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
+            }
+        }
+        return out;
+    }
 
     for dy in 0..dst_h {
-        let sy0 = (dy * src_h) / dst_h;
-        let sy1 = (((dy + 1) * src_h) / dst_h).max(sy0 + 1).min(src_h);
+        let sy0 = cy + (dy * ch) / dst_h;
+        let sy1 = (cy + ((dy + 1) * ch) / dst_h).max(sy0 + 1).min(cy + ch);
         for dx in 0..dst_w {
-            let sx0 = (dx * src_w) / dst_w;
-            let sx1 = (((dx + 1) * src_w) / dst_w).max(sx0 + 1).min(src_w);
-            let mut r_sum = 0.0f32;
-            let mut g_sum = 0.0f32;
-            let mut b_sum = 0.0f32;
-            let mut count = 0.0f32;
+            let sx0 = cx + (dx * cw) / dst_w;
+            let sx1 = (cx + ((dx + 1) * cw) / dst_w).max(sx0 + 1).min(cx + cw);
+            let mut r_sum = 0i32;
+            let mut g_sum = 0i32;
+            let mut b_sum = 0i32;
+            let mut count = 0i32;
             for sy in sy0..sy1 {
                 let row_off = sy * stride;
                 for sx in sx0..sx1 {
                     let idx = row_off + sx * 3;
-                    r_sum += src.get(idx + r_off).copied().unwrap_or(0) as f32;
-                    g_sum += src.get(idx + 1).copied().unwrap_or(0) as f32;
-                    b_sum += src.get(idx + b_off).copied().unwrap_or(0) as f32;
-                    count += 1.0;
+                    r_sum += src.get(idx + r_off).copied().unwrap_or(0) as i32;
+                    g_sum += src.get(idx + 1).copied().unwrap_or(0) as i32;
+                    b_sum += src.get(idx + b_off).copied().unwrap_or(0) as i32;
+                    count += 1;
                 }
             }
-            let r = r_sum / count.max(1.0);
-            let g = g_sum / count.max(1.0);
-            let b = b_sum / count.max(1.0);
-            let y = 16.0 + 0.257 * r + 0.504 * g + 0.098 * b;
-            out.data[dy * dst_w + dx] = y.clamp(0.0, 255.0) as u8;
+            let c = count.max(1);
+            let half = c / 2;
+            let r = (r_sum + half) / c;
+            let g = (g_sum + half) / c;
+            let b = (b_sum + half) / c;
+            let y = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
+            out.data[dy * dst_w + dx] = y.clamp(0, 255) as u8;
         }
     }
 
     for uy in 0..uv_h {
-        let sy0 = (uy * src_h) / uv_h;
-        let sy1 = (((uy + 1) * src_h) / uv_h).max(sy0 + 1).min(src_h);
+        let sy0 = cy + (uy * ch) / uv_h;
+        let sy1 = (cy + ((uy + 1) * ch) / uv_h).max(sy0 + 1).min(cy + ch);
         for ux in 0..uv_w {
-            let sx0 = (ux * src_w) / uv_w;
-            let sx1 = (((ux + 1) * src_w) / uv_w).max(sx0 + 1).min(src_w);
-            let mut r_sum = 0.0f32;
-            let mut g_sum = 0.0f32;
-            let mut b_sum = 0.0f32;
-            let mut count = 0.0f32;
+            let sx0 = cx + (ux * cw) / uv_w;
+            let sx1 = (cx + ((ux + 1) * cw) / uv_w).max(sx0 + 1).min(cx + cw);
+            let mut r_sum = 0i32;
+            let mut g_sum = 0i32;
+            let mut b_sum = 0i32;
+            let mut count = 0i32;
             for sy in sy0..sy1 {
                 let row_off = sy * stride;
                 for sx in sx0..sx1 {
                     let idx = row_off + sx * 3;
-                    r_sum += src.get(idx + r_off).copied().unwrap_or(0) as f32;
-                    g_sum += src.get(idx + 1).copied().unwrap_or(0) as f32;
-                    b_sum += src.get(idx + b_off).copied().unwrap_or(0) as f32;
-                    count += 1.0;
+                    r_sum += src.get(idx + r_off).copied().unwrap_or(0) as i32;
+                    g_sum += src.get(idx + 1).copied().unwrap_or(0) as i32;
+                    b_sum += src.get(idx + b_off).copied().unwrap_or(0) as i32;
+                    count += 1;
                 }
             }
-            let r = r_sum / count.max(1.0);
-            let g = g_sum / count.max(1.0);
-            let b = b_sum / count.max(1.0);
-            let u = 128.0 - 0.148 * r - 0.291 * g + 0.439 * b;
-            let v = 128.0 + 0.439 * r - 0.368 * g - 0.071 * b;
-            out.data[y_len + uy * uv_w + ux] = u.clamp(0.0, 255.0) as u8;
-            out.data[y_len + uv_w * uv_h + uy * uv_w + ux] = v.clamp(0.0, 255.0) as u8;
+            let c = count.max(1);
+            let half = c / 2;
+            let r = (r_sum + half) / c;
+            let g = (g_sum + half) / c;
+            let b = (b_sum + half) / c;
+            let u = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
+            let v = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
+            out.data[y_len + uy * uv_w + ux] = u.clamp(0, 255) as u8;
+            out.data[y_len + uv_w * uv_h + uy * uv_w + ux] = v.clamp(0, 255) as u8;
+        }
+    }
+
+    out
+}
+
+/// Area-averaging (box filter) downscale from packed 3-byte `YCbCr` (`[Y, Cb, Cr]`, 3 B/px)
+/// to planar 8-bit YUV 4:2:0 without any RGB color-space roundtrip.
+pub fn ycbcr24_to_yuv420_scaled(
+    src: &[u8],
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+    preserve_aspect: bool,
+) -> Yuv420Frame {
+    let mut out = Yuv420Frame::new(dst_w, dst_h);
+    let y_len = dst_w * dst_h;
+    let uv_w = dst_w / 2;
+    let uv_h = dst_h / 2;
+    let stride = src_w * 3;
+    let (cx, cy, cw, ch) = if preserve_aspect {
+        aspect_center_crop_rect(src_w, src_h, dst_w, dst_h)
+    } else {
+        (0, 0, src_w, src_h)
+    };
+
+    if (cx, cy, cw, ch) == (0, 0, dst_w, dst_h) && src.len() >= src_h.saturating_mul(stride) {
+        let u_dst_base = y_len;
+        let v_dst_base = y_len + uv_w * uv_h;
+        for uy in 0..uv_h {
+            let r0 = (uy * 2) * stride;
+            let r1 = (uy * 2 + 1) * stride;
+            let y0_row = (uy * 2) * dst_w;
+            let y1_row = (uy * 2 + 1) * dst_w;
+            let uv_row = uy * uv_w;
+            for ux in 0..uv_w {
+                let x = ux * 2;
+                let p00 = r0 + x * 3;
+                let p10 = p00 + 3;
+                let p01 = r1 + x * 3;
+                let p11 = p01 + 3;
+
+                out.data[y0_row + x] = src[p00];
+                out.data[y0_row + x + 1] = src[p10];
+                out.data[y1_row + x] = src[p01];
+                out.data[y1_row + x + 1] = src[p11];
+
+                let cb = (src[p00 + 1] as u16
+                    + src[p10 + 1] as u16
+                    + src[p01 + 1] as u16
+                    + src[p11 + 1] as u16
+                    + 2)
+                    >> 2;
+                let cr = (src[p00 + 2] as u16
+                    + src[p10 + 2] as u16
+                    + src[p01 + 2] as u16
+                    + src[p11 + 2] as u16
+                    + 2)
+                    >> 2;
+                out.data[u_dst_base + uv_row + ux] = cb as u8;
+                out.data[v_dst_base + uv_row + ux] = cr as u8;
+            }
+        }
+        return out;
+    }
+
+    for dy in 0..dst_h {
+        let sy0 = cy + (dy * ch) / dst_h;
+        let sy1 = (cy + ((dy + 1) * ch) / dst_h).max(sy0 + 1).min(cy + ch);
+        for dx in 0..dst_w {
+            let sx0 = cx + (dx * cw) / dst_w;
+            let sx1 = (cx + ((dx + 1) * cw) / dst_w).max(sx0 + 1).min(cx + cw);
+            let mut y_sum = 0u32;
+            let mut count = 0u32;
+            for sy in sy0..sy1 {
+                let row_off = sy * stride;
+                for sx in sx0..sx1 {
+                    y_sum += src.get(row_off + sx * 3).copied().unwrap_or(16) as u32;
+                    count += 1;
+                }
+            }
+            out.data[dy * dst_w + dx] = ((y_sum + count / 2) / count.max(1)) as u8;
+        }
+    }
+
+    for uy in 0..uv_h {
+        let sy0 = cy + (uy * ch) / uv_h;
+        let sy1 = (cy + ((uy + 1) * ch) / uv_h).max(sy0 + 1).min(cy + ch);
+        for ux in 0..uv_w {
+            let sx0 = cx + (ux * cw) / uv_w;
+            let sx1 = (cx + ((ux + 1) * cw) / uv_w).max(sx0 + 1).min(cx + cw);
+            let mut u_sum = 0u32;
+            let mut v_sum = 0u32;
+            let mut count = 0u32;
+            for sy in sy0..sy1 {
+                let row_off = sy * stride;
+                for sx in sx0..sx1 {
+                    let idx = row_off + sx * 3;
+                    u_sum += src.get(idx + 1).copied().unwrap_or(128) as u32;
+                    v_sum += src.get(idx + 2).copied().unwrap_or(128) as u32;
+                    count += 1;
+                }
+            }
+            out.data[y_len + uy * uv_w + ux] = ((u_sum + count / 2) / count.max(1)) as u8;
+            out.data[y_len + uv_w * uv_h + uy * uv_w + ux] =
+                ((v_sum + count / 2) / count.max(1)) as u8;
         }
     }
 
@@ -754,6 +1276,7 @@ fn rgb_or_bgr24_to_yuv420_scaled(
 
 /// Area-averaging (box filter) downscale + BT.601 RGB24 -> planar 8-bit YUV 4:2:0
 /// (for MJPEG and `RGB3` webcam frames).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn rgb24_to_yuv420_scaled(
     rgb: &[u8],
     src_w: usize,
@@ -761,7 +1284,7 @@ pub fn rgb24_to_yuv420_scaled(
     dst_w: usize,
     dst_h: usize,
 ) -> Yuv420Frame {
-    rgb_or_bgr24_to_yuv420_scaled(rgb, src_w, src_h, src_w * 3, dst_w, dst_h, false)
+    rgb_or_bgr24_to_yuv420_scaled(rgb, src_w, src_h, src_w * 3, dst_w, dst_h, false, false)
 }
 
 /// Area-averaging (box filter) downscale + BT.601 BGR24 -> planar 8-bit YUV 4:2:0
@@ -774,7 +1297,7 @@ pub fn bgr24_to_yuv420_scaled(
     dst_w: usize,
     dst_h: usize,
 ) -> Yuv420Frame {
-    rgb_or_bgr24_to_yuv420_scaled(bgr, src_w, src_h, src_w * 3, dst_w, dst_h, true)
+    rgb_or_bgr24_to_yuv420_scaled(bgr, src_w, src_h, src_w * 3, dst_w, dst_h, true, false)
 }
 
 #[inline]
@@ -934,6 +1457,8 @@ pub fn yuv420_to_rgb32(frame: &Yuv420Frame, out: &mut [u32]) {
 }
 
 /// Converts planar 8-bit YUV 4:2:0 to packed RGBA8 bytes (`[r, g, b, 255]`) for `egui`.
+/// Uses bilinear chroma interpolation for dialup resolutions (`<= 160 px` wide) and a fast
+/// integer 2×2-block BT.601 path for higher resolutions.
 pub fn yuv420_to_rgba(frame: &Yuv420Frame, out: &mut [u8]) {
     let w = frame.width;
     let h = frame.height;
@@ -943,6 +1468,33 @@ pub fn yuv420_to_rgba(frame: &Yuv420Frame, out: &mut [u8]) {
     let uv_h = h / 2;
     let u_plane = &frame.data[y_len..y_len + uv_w * uv_h];
     let v_plane = &frame.data[y_len + uv_w * uv_h..];
+
+    if w > DEFAULT_WIDTH {
+        for uy in 0..uv_h {
+            let y0 = uy * 2;
+            let y1 = y0 + 1;
+            let uv_row = uy * uv_w;
+            for ux in 0..uv_w {
+                let u = u_plane[uv_row + ux] as i32 - 128;
+                let v = v_plane[uv_row + ux] as i32 - 128;
+                let rv = 409 * v + 128;
+                let guv = -100 * u - 208 * v + 128;
+                let bu = 516 * u + 128;
+
+                let x0 = ux * 2;
+                let coords = [(x0, y0), (x0 + 1, y0), (x0, y1), (x0 + 1, y1)];
+                for (x, y) in coords {
+                    let c = (frame.data[y * w + x] as i32 - 16).max(0) * 298;
+                    let off = (y * w + x) * 4;
+                    out[off] = ((c + rv) >> 8).clamp(0, 255) as u8;
+                    out[off + 1] = ((c + guv) >> 8).clamp(0, 255) as u8;
+                    out[off + 2] = ((c + bu) >> 8).clamp(0, 255) as u8;
+                    out[off + 3] = 255;
+                }
+            }
+        }
+        return;
+    }
 
     for y in 0..h {
         for x in 0..w {
@@ -958,6 +1510,60 @@ pub fn yuv420_to_rgba(frame: &Yuv420Frame, out: &mut [u8]) {
             out[off + 3] = 255;
         }
     }
+}
+
+/// Converts a YUV 4:2:0 frame to RGBA8, subsampling down to at most `max_w` wide for small
+/// previews (such as the local PiP) to avoid uploading full-resolution textures every frame.
+pub fn yuv420_to_rgba_downscaled(
+    frame: &Yuv420Frame,
+    max_w: usize,
+    out: &mut Vec<u8>,
+) -> (usize, usize) {
+    let w = frame.width;
+    let h = frame.height;
+    if w <= max_w || max_w < 2 {
+        let len = w * h * 4;
+        if out.len() != len {
+            out.resize(len, 255);
+        }
+        yuv420_to_rgba(frame, out);
+        return (w, h);
+    }
+
+    let step = w.div_ceil(max_w).max(2);
+    let out_w = (w / step).max(2);
+    let out_h = (h / step).max(2);
+    let len = out_w * out_h * 4;
+    if out.len() != len {
+        out.resize(len, 255);
+    }
+
+    let y_len = w * h;
+    let uv_w = w / 2;
+    let uv_h = h / 2;
+    let u_plane = &frame.data[y_len..y_len + uv_w * uv_h];
+    let v_plane = &frame.data[y_len + uv_w * uv_h..];
+
+    for dy in 0..out_h {
+        let sy = (dy * step).min(h - 1);
+        let uy = (sy / 2).min(uv_h - 1);
+        let y_row = sy * w;
+        let uv_row = uy * uv_w;
+        for dx in 0..out_w {
+            let sx = (dx * step).min(w - 1);
+            let ux = (sx / 2).min(uv_w - 1);
+            let c = (frame.data[y_row + sx] as i32 - 16).max(0) * 298;
+            let u = u_plane[uv_row + ux] as i32 - 128;
+            let v = v_plane[uv_row + ux] as i32 - 128;
+            let off = (dy * out_w + dx) * 4;
+            out[off] = ((c + 409 * v + 128) >> 8).clamp(0, 255) as u8;
+            out[off + 1] = ((c - 100 * u - 208 * v + 128) >> 8).clamp(0, 255) as u8;
+            out[off + 2] = ((c + 516 * u + 128) >> 8).clamp(0, 255) as u8;
+            out[off + 3] = 255;
+        }
+    }
+
+    (out_w, out_h)
 }
 
 /// Selectable camera option for the GUI lobby dropdown.
@@ -1269,8 +1875,9 @@ pub fn spawn_v4l_capture_handle_with_config(
     let width = fmt.width as usize;
     let height = fmt.height as usize;
     let stride = fmt.stride as usize;
-    let dst_w = cfg.dst_w;
-    let dst_h = cfg.dst_h;
+    let max_w = cfg.dst_w;
+    let max_h = cfg.dst_h;
+    let (dst_w, dst_h) = clamp_capture_target(width, height, max_w, max_h);
     let use_avg = cfg.use_frame_averager;
     let use_denoise = cfg.use_temporal_denoiser;
     let mut stream = V4lStream::with_buffers(&dev, V4lBufType::VideoCapture, 2)?
@@ -1300,7 +1907,7 @@ pub fn spawn_v4l_capture_handle_with_config(
                     if elapsed + avg_window < min_interval {
                         continue;
                     }
-                } else if elapsed < min_interval {
+                } else if elapsed < min_interval || tx.capacity() == 0 {
                     continue;
                 }
                 let len = (meta.bytesused as usize).min(buf.len());
@@ -1308,32 +1915,41 @@ pub fn spawn_v4l_capture_handle_with_config(
 
                 let maybe_frame = match pixel_fmt {
                     V4lPixelFormat::Yuyv => Some(packed_422_to_yuv420_scaled(
-                        raw, width, height, stride, dst_w, dst_h, false,
+                        raw, width, height, stride, dst_w, dst_h, false, true,
                     )),
                     V4lPixelFormat::Uyvy => Some(packed_422_to_yuv420_scaled(
-                        raw, width, height, stride, dst_w, dst_h, true,
+                        raw, width, height, stride, dst_w, dst_h, true, true,
                     )),
                     V4lPixelFormat::Nv12 => Some(nv12_to_yuv420_scaled_stride(
-                        raw, width, height, stride, dst_w, dst_h,
+                        raw, width, height, stride, dst_w, dst_h, true,
                     )),
                     V4lPixelFormat::Yu12 => Some(yuv420p_to_yuv420_scaled_stride(
-                        raw, width, height, stride, dst_w, dst_h, false,
+                        raw, width, height, stride, dst_w, dst_h, false, true,
                     )),
                     V4lPixelFormat::Yv12 => Some(yuv420p_to_yuv420_scaled_stride(
-                        raw, width, height, stride, dst_w, dst_h, true,
+                        raw, width, height, stride, dst_w, dst_h, true, true,
                     )),
                     V4lPixelFormat::Rgb3 => Some(rgb_or_bgr24_to_yuv420_scaled(
-                        raw, width, height, stride, dst_w, dst_h, false,
+                        raw, width, height, stride, dst_w, dst_h, false, true,
                     )),
                     V4lPixelFormat::Bgr3 => Some(rgb_or_bgr24_to_yuv420_scaled(
-                        raw, width, height, stride, dst_w, dst_h, true,
+                        raw, width, height, stride, dst_w, dst_h, true, true,
                     )),
                     V4lPixelFormat::Mjpg => {
-                        let mut dec = JpegDecoder::new(ZCursor::new(raw));
+                        let opts =
+                            DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::YCbCr);
+                        let mut dec = JpegDecoder::new_with_options(ZCursor::new(raw), opts);
                         match dec.decode() {
-                            Ok(rgb) => {
+                            Ok(buf) => {
                                 let (jw, jh) = dec.dimensions().unwrap_or((width, height));
-                                Some(rgb24_to_yuv420_scaled(&rgb, jw, jh, dst_w, dst_h))
+                                let (jw_dst, jh_dst) = clamp_capture_target(jw, jh, max_w, max_h);
+                                if buf.len() == jw * jh * 3 {
+                                    Some(ycbcr24_to_yuv420_scaled(
+                                        &buf, jw, jh, jw_dst, jh_dst, true,
+                                    ))
+                                } else {
+                                    None
+                                }
                             }
                             Err(_) => None,
                         }
@@ -1641,5 +2257,143 @@ mod tests {
         let yuv_rgb = rgb24_to_yuv420_scaled(&rgb, 4, 4, 2, 2);
         let yuv_bgr = bgr24_to_yuv420_scaled(&bgr, 4, 4, 2, 2);
         assert_eq!(yuv_rgb.data, yuv_bgr.data);
+    }
+
+    #[test]
+    fn aspect_center_crop_rect_handles_wide_tall_and_exact() {
+        // 16:9 -> 4:3 crops left/right symmetrically (even-aligned).
+        assert_eq!(
+            aspect_center_crop_rect(1280, 720, 160, 120),
+            (160, 0, 960, 720)
+        );
+        // 4:3 -> 16:9 crops top/bottom symmetrically (even-aligned).
+        assert_eq!(
+            aspect_center_crop_rect(640, 480, 1280, 720),
+            (0, 60, 640, 360)
+        );
+        // Exact match returns full frame.
+        assert_eq!(
+            aspect_center_crop_rect(640, 480, 160, 120),
+            (0, 0, 640, 480)
+        );
+    }
+
+    #[test]
+    fn preserve_aspect_scaling_crops_instead_of_squishing() {
+        // 16x8 (2:1) YUYV with dark side bars (Y=20) and bright center 8x8 square (Y=200).
+        let w = 16usize;
+        let h = 8usize;
+        let mut yuyv = Vec::with_capacity(w * h * 2);
+        for _y in 0..h {
+            for x in (0..w).step_by(2) {
+                let luma = if (4..12).contains(&x) { 200 } else { 20 };
+                yuyv.extend_from_slice(&[luma, 128, luma, 128]);
+            }
+        }
+        let out = packed_422_to_yuv420_scaled(&yuyv, w, h, w * 2, 4, 4, false, true);
+        assert!(
+            out.y_plane().iter().all(|&v| v == 200),
+            "expected side bars to be cropped out, got {:?}",
+            out.y_plane()
+        );
+    }
+
+    #[test]
+    fn yuv420_to_rgba_fast_path_matches_bt601() {
+        let w = 320;
+        let h = 240;
+        let mut frame = Yuv420Frame::new(w, h);
+        let y_len = w * h;
+        let uv_len = (w / 2) * (h / 2);
+        // Uniform Y=150, U=90, V=170 -> BT.601: R≈223, G≈140, B≈79
+        frame.data[..y_len].fill(150);
+        frame.data[y_len..y_len + uv_len].fill(90);
+        frame.data[y_len + uv_len..].fill(170);
+
+        let mut rgba = vec![0u8; w * h * 4];
+        yuv420_to_rgba(&frame, &mut rgba);
+        assert!((rgba[0] as i32 - 223).abs() <= 3, "r={}", rgba[0]);
+        assert!((rgba[1] as i32 - 140).abs() <= 3, "g={}", rgba[1]);
+        assert!((rgba[2] as i32 - 79).abs() <= 3, "b={}", rgba[2]);
+        assert_eq!(rgba[3], 255);
+    }
+
+    #[test]
+    fn one_to_one_capture_fast_paths_produce_expected_planes() {
+        let yuyv = [
+            100, 90, 120, 160, 140, 100, 160, 170, // row 0
+            100, 110, 120, 180, 140, 120, 160, 190, // row 1
+        ];
+        let y = packed_422_to_yuv420_scaled(&yuyv, 4, 2, 8, 4, 2, false, true);
+        assert_eq!(y.y_plane(), &[100, 120, 140, 160, 100, 120, 140, 160]);
+        assert_eq!(&y.data[8..12], &[100, 110, 170, 180]);
+
+        let nv12 = [10, 20, 30, 40, 50, 60, 70, 80, 90, 170, 110, 180];
+        let n = nv12_to_yuv420_scaled_stride(&nv12, 4, 2, 4, 4, 2, true);
+        assert_eq!(n.y_plane(), &[10, 20, 30, 40, 50, 60, 70, 80]);
+        assert_eq!(&n.data[8..12], &[90, 110, 170, 180]);
+
+        let yu12 = [10, 20, 30, 40, 50, 60, 70, 80, 90, 110, 170, 180];
+        let p = yuv420p_to_yuv420_scaled_stride(&yu12, 4, 2, 4, 4, 2, false, true);
+        assert_eq!(p.y_plane(), &[10, 20, 30, 40, 50, 60, 70, 80]);
+        assert_eq!(&p.data[8..12], &[90, 110, 170, 180]);
+
+        let rgb = [200u8, 120, 80].repeat(8);
+        let r = rgb_or_bgr24_to_yuv420_scaled(&rgb, 4, 2, 12, 4, 2, false, true);
+        assert!(r.y_plane().iter().all(|&v| (v as i32 - 135).abs() <= 2));
+        assert!(r.data[8..10].iter().all(|&v| (v as i32 - 98).abs() <= 2));
+        assert!(r.data[10..12].iter().all(|&v| (v as i32 - 166).abs() <= 2));
+    }
+
+    #[test]
+    fn clamp_capture_target_never_upscales() {
+        assert_eq!(clamp_capture_target(640, 480, 1280, 720), (640, 480));
+        assert_eq!(clamp_capture_target(1280, 720, 160, 120), (160, 120));
+        assert_eq!(clamp_capture_target(640, 480, 640, 480), (640, 480));
+        assert_eq!(clamp_capture_target(640, 360, 480, 360), (480, 270));
+    }
+
+    #[test]
+    fn encoder_worker_adapts_to_smaller_native_frame() {
+        let tier = crate::tier::BandwidthTier::Lan50m.profile();
+        let mut worker = spawn_video_encoder_worker(tier, 30).expect("spawn worker");
+        let frame = generate_talking_head_frame(640, 480, 0, 30);
+        worker
+            .cmd_tx
+            .send(VideoEncodeCmd::Frame {
+                frame,
+                timestamp_us: 0,
+            })
+            .expect("send frame");
+        let pkt = worker.pkt_rx.blocking_recv().expect("recv encoded");
+        assert!(!pkt.data.is_empty());
+        assert!(pkt.is_keyframe);
+        let mut dec = Av2Decoder::new();
+        let recon = dec.decode(&pkt.data).expect("decode adapted keyframe");
+        assert_eq!((recon.width, recon.height), (640, 480));
+        worker.shutdown();
+    }
+
+    #[test]
+    fn ycbcr24_to_yuv420_1to1_and_scaled() {
+        let src = [100u8, 90, 170].repeat(8);
+        let exact = ycbcr24_to_yuv420_scaled(&src, 4, 2, 4, 2, true);
+        assert!(exact.y_plane().iter().all(|&v| v == 100));
+        assert_eq!(&exact.data[8..10], &[90, 90]);
+        assert_eq!(&exact.data[10..12], &[170, 170]);
+
+        let scaled = ycbcr24_to_yuv420_scaled(&src, 4, 2, 2, 2, false);
+        assert!(scaled.y_plane().iter().all(|&v| v == 100));
+        assert_eq!(scaled.data[4], 90);
+        assert_eq!(scaled.data[5], 170);
+    }
+
+    #[test]
+    fn yuv420_to_rgba_downscaled_reduces_large_frames_and_preserves_aspect() {
+        let frame = generate_talking_head_frame(1280, 720, 0, 30);
+        let mut rgba = Vec::new();
+        let (ow, oh) = yuv420_to_rgba_downscaled(&frame, 320, &mut rgba);
+        assert_eq!((ow, oh), (320, 180));
+        assert_eq!(rgba.len(), 320 * 180 * 4);
     }
 }

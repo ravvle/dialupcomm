@@ -21,7 +21,7 @@ use crate::video::{
     CameraDevice, DEFAULT_HEIGHT, DEFAULT_WIDTH, VideoCaptureConfig, Yuv420Frame,
     generate_talking_head_frame, list_cameras, spawn_synthetic_video_sized,
     spawn_v4l_capture_handle, spawn_v4l_capture_handle_with_config, upscale_rgba_bicubic,
-    yuv420_to_rgba,
+    yuv420_to_rgba, yuv420_to_rgba_downscaled,
 };
 
 const REMOTE_UPSCALE: usize = 3;
@@ -1720,16 +1720,13 @@ impl DialupApp {
                 }
             }
 
-            // Upload latest local webcam frame into the PiP self-view texture.
+            // Upload latest local webcam frame into the PiP self-view texture (downscaled for speed).
             if video_enabled {
                 if let Some(frame) = active.shared.latest_local_frame.lock().unwrap().take() {
-                    let rgba_len = frame.width * frame.height * 4;
-                    if active.local_rgba_buf.len() != rgba_len {
-                        active.local_rgba_buf.resize(rgba_len, 255);
-                    }
-                    yuv420_to_rgba(&frame, &mut active.local_rgba_buf);
+                    let (pip_w, pip_h) =
+                        yuv420_to_rgba_downscaled(&frame, 320, &mut active.local_rgba_buf);
                     let img = egui::ColorImage::from_rgba_unmultiplied(
-                        [frame.width, frame.height],
+                        [pip_w, pip_h],
                         &active.local_rgba_buf,
                     );
                     if let Some(tex) = &mut active.local_texture {
@@ -1873,6 +1870,12 @@ impl DialupApp {
 
             let avail_h = ui.available_height().max(40.0);
             let avail_w = ui.available_width().max(40.0);
+            if active.texture.is_none()
+                && let Some(neg) = *active.shared.negotiated_tier.lock().unwrap()
+            {
+                let p = neg.profile();
+                active.remote_size = (p.video_width, p.video_height);
+            }
             let (rw, rh) = active.remote_size;
             let rw_f = rw.max(1) as f32;
             let rh_f = rh.max(1) as f32;
@@ -1964,7 +1967,10 @@ impl DialupApp {
 
             // Picture-in-Picture local self-view in the bottom-right corner.
             if let Some(local_tex) = &active.local_texture {
-                let pip_size = disp_size * 0.25;
+                let max_pip = disp_size * 0.25;
+                let tex_sz = local_tex.resolution_vec2();
+                let s = (max_pip.x / tex_sz.x.max(1.0)).min(max_pip.y / tex_sz.y.max(1.0));
+                let pip_size = tex_sz * s;
                 let inset = 10.0;
                 let pip_min = egui::pos2(
                     video_rect.max.x - pip_size.x - inset,

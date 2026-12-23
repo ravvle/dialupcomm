@@ -424,23 +424,38 @@ impl InnerPacket {
 }
 
 /// Splits an encoded AV2 frame into chunks each at most `max_chunk_bytes` bytes.
-pub fn chunk_p_frame(frame_id: u16, payload: &[u8], max_chunk_bytes: usize) -> Vec<VideoChunk> {
+/// Returns `None` if the frame would exceed `MAX_KEYFRAME_CHUNKS` (255) chunks.
+pub fn try_chunk_frame(
+    frame_id: u16,
+    payload: &[u8],
+    max_chunk_bytes: usize,
+) -> Option<Vec<VideoChunk>> {
     assert!(max_chunk_bytes > 0, "max_chunk_bytes must be > 0");
     if payload.is_empty() {
-        return Vec::new();
+        return Some(Vec::new());
     }
     let total = payload.len().div_ceil(max_chunk_bytes);
-    assert!(total <= u8::MAX as usize, "frame exceeds 255 chunks");
-    payload
-        .chunks(max_chunk_bytes)
-        .enumerate()
-        .map(|(idx, slice)| VideoChunk {
-            frame_id,
-            chunk_idx: idx as u8,
-            chunk_total: total as u8,
-            data: slice.to_vec(),
-        })
-        .collect()
+    if total > MAX_KEYFRAME_CHUNKS {
+        return None;
+    }
+    Some(
+        payload
+            .chunks(max_chunk_bytes)
+            .enumerate()
+            .map(|(idx, slice)| VideoChunk {
+                frame_id,
+                chunk_idx: idx as u8,
+                chunk_total: total as u8,
+                data: slice.to_vec(),
+            })
+            .collect(),
+    )
+}
+
+/// Splits an encoded AV2 frame into chunks each at most `max_chunk_bytes` bytes.
+#[cfg(test)]
+pub fn chunk_p_frame(frame_id: u16, payload: &[u8], max_chunk_bytes: usize) -> Vec<VideoChunk> {
+    try_chunk_frame(frame_id, payload, max_chunk_bytes).expect("frame exceeds 255 chunks")
 }
 
 /// Accumulates ARQ-protected keyframe chunks (up to 255) and produces either a 32-bit
@@ -624,9 +639,14 @@ impl VideoReassembler {
         }
     }
 
-    #[cfg(test)]
     pub fn is_awaiting_keyframe(&self) -> bool {
         self.awaiting_keyframe
+    }
+
+    /// Marks the prediction chain broken so callers request a recovery keyframe.
+    pub fn mark_need_keyframe(&mut self) {
+        self.pending = None;
+        self.awaiting_keyframe = true;
     }
 
     /// Resets the prediction chain when a complete keyframe (I-frame) arrives.
@@ -982,5 +1002,21 @@ mod tests {
         assert_eq!(base, 255);
         assert_eq!(mask, u32::MAX);
         assert!(frame.is_none());
+    }
+
+    #[test]
+    fn try_chunk_frame_rejects_oversized_and_mark_need_keyframe_resets() {
+        let oversized = vec![0u8; 256 * 100];
+        assert!(try_chunk_frame(1, &oversized, 100).is_none());
+        let ok = vec![0u8; 255 * 100];
+        assert_eq!(try_chunk_frame(1, &ok, 100).unwrap().len(), 255);
+
+        let mut reasm = VideoReassembler::new();
+        reasm.on_keyframe_received(1);
+        assert!(!reasm.is_awaiting_keyframe());
+        reasm.mark_need_keyframe();
+        assert!(reasm.is_awaiting_keyframe());
+        reasm.on_keyframe_received(2);
+        assert!(!reasm.is_awaiting_keyframe());
     }
 }
