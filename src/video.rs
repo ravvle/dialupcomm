@@ -15,6 +15,8 @@ use tokio::sync::mpsc;
 use zune_jpeg::JpegDecoder;
 use zune_jpeg::zune_core::bytestream::ZCursor;
 
+use crate::tier::{TierProfile, VideoEncoderPreset};
+
 pub const DEFAULT_WIDTH: usize = 160;
 pub const DEFAULT_HEIGHT: usize = 120;
 pub const DEFAULT_BITRATE_BPS: u64 = 15_500;
@@ -117,6 +119,8 @@ pub struct Av2Encoder {
     width: usize,
     height: usize,
     buffer_ms: u32,
+    min_bitrate_bps: u64,
+    max_bitrate_bps: u64,
 }
 
 impl Av2Encoder {
@@ -130,15 +134,43 @@ impl Av2Encoder {
         Self::new_with_params(width, height, fps, target_bitrate_bps, quantizer, &[], RC_BUFFER_MS)
     }
 
-    pub fn new_with_params(
-        width: usize,
-        height: usize,
+    pub fn new_for_tier(
+        tier: &TierProfile,
         fps: u32,
-        target_bitrate_bps: u64,
-        quantizer: u32,
-        extra: &[(String, f32)],
-        buffer_ms: u32,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        let (params, block_log2) = match tier.video_preset {
+            VideoEncoderPreset::DialupExhaustive => (Self::dialup_exhaustive_params()?, 3),
+            VideoEncoderPreset::Standard(name) => (preset_params(Codec::Av2, 1, name)?, 4),
+        };
+        let config = EncoderConfig {
+            codec: Codec::Av2,
+            width: tier.video_width,
+            height: tier.video_height,
+            frame_rate: FrameRate {
+                num: fps.max(1),
+                den: 1,
+            },
+            quantizer: 42,
+            intra_period: 3000,
+            block_log2,
+            key_qp_offset: None,
+            temporal_layers: 1,
+            signal: StreamSignal::default(),
+            params,
+        };
+        let mut encoder = Encoder::<Av2Backend>::new(config)?;
+        encoder.set_rate_control(rc_config(tier.initial_video_bitrate_bps, RC_BUFFER_MS))?;
+        Ok(Self {
+            encoder,
+            width: tier.video_width,
+            height: tier.video_height,
+            buffer_ms: RC_BUFFER_MS,
+            min_bitrate_bps: tier.min_video_bitrate_bps,
+            max_bitrate_bps: tier.max_video_bitrate_bps,
+        })
+    }
+
+    fn dialup_exhaustive_params() -> Result<nanocodec::ParamOverrides, Box<dyn std::error::Error>> {
         let mut params = preset_params(Codec::Av2, 1, "slower")?;
         // Exhaustive partition & RD search
         params.set("planner.inter_min_log2", 3.0);
@@ -179,6 +211,19 @@ impl Av2Encoder {
         params.set("decision.noise_skip_chroma_ratio", 2.0);
         params.set("planner.noise_split", 1.0);
         params.set("rate.skip_budget", 1.0);
+        Ok(params)
+    }
+
+    pub fn new_with_params(
+        width: usize,
+        height: usize,
+        fps: u32,
+        target_bitrate_bps: u64,
+        quantizer: u32,
+        extra: &[(String, f32)],
+        buffer_ms: u32,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let mut params = Self::dialup_exhaustive_params()?;
         for (k, v) in extra {
             params.set(k, *v);
         }
@@ -203,6 +248,8 @@ impl Av2Encoder {
             width,
             height,
             buffer_ms,
+            min_bitrate_bps: MIN_VIDEO_BITRATE_BPS,
+            max_bitrate_bps: MAX_VIDEO_BITRATE_BPS,
         })
     }
 
@@ -214,7 +261,7 @@ impl Av2Encoder {
         &mut self,
         target_bitrate_bps: u64,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let clamped = target_bitrate_bps.clamp(MIN_VIDEO_BITRATE_BPS, MAX_VIDEO_BITRATE_BPS);
+        let clamped = target_bitrate_bps.clamp(self.min_bitrate_bps, self.max_bitrate_bps);
         self.encoder
             .set_rate_control(rc_config(clamped, self.buffer_ms))?;
         Ok(())
@@ -991,8 +1038,44 @@ pub fn list_cameras() -> Vec<CameraDevice> {
     cams
 }
 
-/// Spawns a synthetic talking-head YUV420 source running at `target_fps`.
-pub fn spawn_synthetic_video(target_fps: u32) -> mpsc::Receiver<Yuv420Frame> {
+/// Capture geometry, frame rate, and pre-filtering options for a bandwidth tier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VideoCaptureConfig {
+    pub dst_w: usize,
+    pub dst_h: usize,
+    pub fps: u32,
+    pub use_frame_averager: bool,
+    pub use_temporal_denoiser: bool,
+}
+
+impl VideoCaptureConfig {
+    pub const fn dialup_default(fps: u32) -> Self {
+        Self {
+            dst_w: DEFAULT_WIDTH,
+            dst_h: DEFAULT_HEIGHT,
+            fps,
+            use_frame_averager: true,
+            use_temporal_denoiser: true,
+        }
+    }
+
+    pub const fn from_tier(tier: &TierProfile, fps: u32) -> Self {
+        Self {
+            dst_w: tier.video_width,
+            dst_h: tier.video_height,
+            fps,
+            use_frame_averager: tier.use_frame_averager,
+            use_temporal_denoiser: tier.use_temporal_denoiser,
+        }
+    }
+}
+
+/// Spawns a synthetic talking-head YUV420 source at the given resolution and frame rate.
+pub fn spawn_synthetic_video_sized(
+    width: usize,
+    height: usize,
+    target_fps: u32,
+) -> mpsc::Receiver<Yuv420Frame> {
     let (tx, rx) = mpsc::channel::<Yuv420Frame>(2);
     let fps = target_fps.max(1);
     let interval_ms = (1000 / fps) as u64;
@@ -1002,7 +1085,7 @@ pub fn spawn_synthetic_video(target_fps: u32) -> mpsc::Receiver<Yuv420Frame> {
         let mut idx = 0usize;
         loop {
             tick.tick().await;
-            let frame = generate_talking_head_frame(DEFAULT_WIDTH, DEFAULT_HEIGHT, idx, fps);
+            let frame = generate_talking_head_frame(width, height, idx, fps);
             idx += 1;
             if tx.is_closed() {
                 break;
@@ -1157,13 +1240,23 @@ pub fn spawn_v4l_capture_handle(
     device_path: &str,
     target_fps: u32,
 ) -> Result<(mpsc::Receiver<Yuv420Frame>, std::thread::JoinHandle<()>), Box<dyn std::error::Error + Send + Sync>> {
+    spawn_v4l_capture_handle_with_config(device_path, VideoCaptureConfig::dialup_default(target_fps))
+}
+
+/// Opens a Linux V4L2 camera configured for `cfg`'s target resolution, FPS, and denoise pipeline.
+pub fn spawn_v4l_capture_handle_with_config(
+    device_path: &str,
+    cfg: VideoCaptureConfig,
+) -> Result<(mpsc::Receiver<Yuv420Frame>, std::thread::JoinHandle<()>), Box<dyn std::error::Error + Send + Sync>> {
     let dev = V4lDevice::with_path(device_path)?;
     let available: Vec<FourCC> = dev
         .enum_formats()
         .map(|descs| descs.into_iter().map(|d| d.fourcc).collect())
         .unwrap_or_default();
     let preferred = pick_preferred_v4l_format(&available).unwrap_or_else(|| FourCC::new(b"YUYV"));
-    let requested = V4lFormat::new(640, 480, preferred);
+    let req_w = cfg.dst_w.max(640) as u32;
+    let req_h = cfg.dst_h.max(480) as u32;
+    let requested = V4lFormat::new(req_w, req_h, preferred);
     let fmt = dev.set_format(&requested)?;
     let Some(pixel_fmt) = parse_v4l_format(fmt.fourcc) else {
         return Err(format!(
@@ -1176,12 +1269,16 @@ pub fn spawn_v4l_capture_handle(
     let width = fmt.width as usize;
     let height = fmt.height as usize;
     let stride = fmt.stride as usize;
+    let dst_w = cfg.dst_w;
+    let dst_h = cfg.dst_h;
+    let use_avg = cfg.use_frame_averager;
+    let use_denoise = cfg.use_temporal_denoiser;
     let mut stream = V4lStream::with_buffers(&dev, V4lBufType::VideoCapture, 2)?
         .start()
         .map_err(|(err, _)| err)?;
 
     let (tx, rx) = mpsc::channel::<Yuv420Frame>(2);
-    let min_interval = Duration::from_millis((1000 / target_fps.max(1)) as u64);
+    let min_interval = Duration::from_millis((1000 / cfg.fps.max(1)) as u64);
 
     let handle = std::thread::Builder::new()
         .name("v4l2-capture".into())
@@ -1199,7 +1296,11 @@ pub fn spawn_v4l_capture_handle(
                     continue;
                 };
                 let elapsed = last_sent.elapsed();
-                if elapsed + avg_window < min_interval {
+                if use_avg {
+                    if elapsed + avg_window < min_interval {
+                        continue;
+                    }
+                } else if elapsed < min_interval {
                     continue;
                 }
                 let len = (meta.bytesused as usize).min(buf.len());
@@ -1207,93 +1308,56 @@ pub fn spawn_v4l_capture_handle(
 
                 let maybe_frame = match pixel_fmt {
                     V4lPixelFormat::Yuyv => Some(packed_422_to_yuv420_scaled(
-                        raw,
-                        width,
-                        height,
-                        stride,
-                        DEFAULT_WIDTH,
-                        DEFAULT_HEIGHT,
-                        false,
+                        raw, width, height, stride, dst_w, dst_h, false,
                     )),
                     V4lPixelFormat::Uyvy => Some(packed_422_to_yuv420_scaled(
-                        raw,
-                        width,
-                        height,
-                        stride,
-                        DEFAULT_WIDTH,
-                        DEFAULT_HEIGHT,
-                        true,
+                        raw, width, height, stride, dst_w, dst_h, true,
                     )),
                     V4lPixelFormat::Nv12 => Some(nv12_to_yuv420_scaled_stride(
-                        raw,
-                        width,
-                        height,
-                        stride,
-                        DEFAULT_WIDTH,
-                        DEFAULT_HEIGHT,
+                        raw, width, height, stride, dst_w, dst_h,
                     )),
                     V4lPixelFormat::Yu12 => Some(yuv420p_to_yuv420_scaled_stride(
-                        raw,
-                        width,
-                        height,
-                        stride,
-                        DEFAULT_WIDTH,
-                        DEFAULT_HEIGHT,
-                        false,
+                        raw, width, height, stride, dst_w, dst_h, false,
                     )),
                     V4lPixelFormat::Yv12 => Some(yuv420p_to_yuv420_scaled_stride(
-                        raw,
-                        width,
-                        height,
-                        stride,
-                        DEFAULT_WIDTH,
-                        DEFAULT_HEIGHT,
-                        true,
+                        raw, width, height, stride, dst_w, dst_h, true,
                     )),
                     V4lPixelFormat::Rgb3 => Some(rgb_or_bgr24_to_yuv420_scaled(
-                        raw,
-                        width,
-                        height,
-                        stride,
-                        DEFAULT_WIDTH,
-                        DEFAULT_HEIGHT,
-                        false,
+                        raw, width, height, stride, dst_w, dst_h, false,
                     )),
                     V4lPixelFormat::Bgr3 => Some(rgb_or_bgr24_to_yuv420_scaled(
-                        raw,
-                        width,
-                        height,
-                        stride,
-                        DEFAULT_WIDTH,
-                        DEFAULT_HEIGHT,
-                        true,
+                        raw, width, height, stride, dst_w, dst_h, true,
                     )),
                     V4lPixelFormat::Mjpg => {
                         let mut dec = JpegDecoder::new(ZCursor::new(raw));
                         match dec.decode() {
                             Ok(rgb) => {
                                 let (jw, jh) = dec.dimensions().unwrap_or((width, height));
-                                Some(rgb24_to_yuv420_scaled(
-                                    &rgb,
-                                    jw,
-                                    jh,
-                                    DEFAULT_WIDTH,
-                                    DEFAULT_HEIGHT,
-                                ))
+                                Some(rgb24_to_yuv420_scaled(&rgb, jw, jh, dst_w, dst_h))
                             }
                             Err(_) => None,
                         }
                     }
                 };
 
-                if let Some(frame) = maybe_frame {
-                    averager.push(&frame);
-                    if elapsed >= min_interval
-                        && let Some(mut averaged) = averager.take()
-                    {
-                        denoiser.process(&mut averaged);
+                if let Some(mut frame) = maybe_frame {
+                    if use_avg {
+                        averager.push(&frame);
+                        if elapsed >= min_interval
+                            && let Some(mut averaged) = averager.take()
+                        {
+                            if use_denoise {
+                                denoiser.process(&mut averaged);
+                            }
+                            last_sent = Instant::now();
+                            let _ = tx.try_send(averaged);
+                        }
+                    } else {
+                        if use_denoise {
+                            denoiser.process(&mut frame);
+                        }
                         last_sent = Instant::now();
-                        let _ = tx.try_send(averaged);
+                        let _ = tx.try_send(frame);
                     }
                 }
             }
@@ -1302,27 +1366,20 @@ pub fn spawn_v4l_capture_handle(
     Ok((rx, handle))
 }
 
-/// Opens a Linux V4L2 camera, negotiates the highest-priority supported color format
-/// (`YUYV`, `NV12`, `YU12`, `YV12`, `UYVY`, `MJPG`, `RGB3`, or `BGR3`), scales to
-/// `160x120` YUV420, and delivers frames on a channel throttled to `target_fps`.
-pub fn spawn_v4l_capture(
-    device_path: &str,
-    target_fps: u32,
-) -> Result<mpsc::Receiver<Yuv420Frame>, Box<dyn std::error::Error + Send + Sync>> {
-    spawn_v4l_capture_handle(device_path, target_fps).map(|(rx, _)| rx)
-}
-
-/// Opens the requested V4L2 camera at `fps`, falling back to synthetic video on error or `None`.
-pub fn open_video_source(camera_path: Option<&str>, fps: u32) -> mpsc::Receiver<Yuv420Frame> {
+/// Opens the requested V4L2 camera using `cfg`, falling back to sized synthetic video on error or `None`.
+pub fn open_video_source_with_config(
+    camera_path: Option<&str>,
+    cfg: VideoCaptureConfig,
+) -> mpsc::Receiver<Yuv420Frame> {
     match camera_path {
-        None => spawn_synthetic_video(fps),
-        Some(path) => match spawn_v4l_capture(path, fps) {
-            Ok(rx) => rx,
+        None => spawn_synthetic_video_sized(cfg.dst_w, cfg.dst_h, cfg.fps),
+        Some(path) => match spawn_v4l_capture_handle_with_config(path, cfg) {
+            Ok((rx, _)) => rx,
             Err(err) => {
                 eprintln!(
                     "warning: could not open camera {path} ({err}); falling back to synthetic video"
                 );
-                spawn_synthetic_video(fps)
+                spawn_synthetic_video_sized(cfg.dst_w, cfg.dst_h, cfg.fps)
             }
         },
     }

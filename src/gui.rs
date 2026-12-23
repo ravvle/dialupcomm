@@ -14,11 +14,13 @@ use crate::chat::{
     truncate_utf8_bytes,
 };
 use crate::protocol::MAX_CHAT_TEXT_BYTES;
+use crate::tier::{BandwidthTier, format_bps};
 use crate::transport::{PeerConnection, PeerListener};
 use crate::ui::VideoWindowHandle;
 use crate::video::{
-    CameraDevice, DEFAULT_HEIGHT, DEFAULT_WIDTH, Yuv420Frame, generate_talking_head_frame,
-    list_cameras, open_video_source, spawn_v4l_capture_handle, upscale_rgba_bicubic,
+    CameraDevice, DEFAULT_HEIGHT, DEFAULT_WIDTH, VideoCaptureConfig, Yuv420Frame,
+    generate_talking_head_frame, list_cameras, spawn_synthetic_video_sized,
+    spawn_v4l_capture_handle, spawn_v4l_capture_handle_with_config, upscale_rgba_bicubic,
     yuv420_to_rgba,
 };
 
@@ -42,6 +44,8 @@ struct SharedCallState {
     latest_frame: Mutex<Option<Yuv420Frame>>,
     latest_local_frame: Arc<Mutex<Option<Yuv420Frame>>>,
     live_stats: Arc<Mutex<LiveCallSnapshot>>,
+    requested_tier: BandwidthTier,
+    negotiated_tier: Mutex<Option<BandwidthTier>>,
     chat_events: Mutex<VecDeque<ChatEvent>>,
     finished: AtomicBool,
 }
@@ -55,6 +59,7 @@ struct ActiveCall {
     chat_tx: mpsc::Sender<(u32, String)>,
     shared: Arc<SharedCallState>,
     connected: Arc<AtomicBool>,
+    remote_size: (usize, usize),
     texture: Option<egui::TextureHandle>,
     rgba_buf: Vec<u8>,
     upscaled_rgba_buf: Vec<u8>,
@@ -886,6 +891,7 @@ struct DialupApp {
     ip_panel: IpPanelState,
     lobby_preview: LobbyCameraPreview,
     last_window_theme: Option<egui::Theme>,
+    selected_tier: BandwidthTier,
     fps: u32,
     cameras: Vec<CameraDevice>,
     selected_camera: usize,
@@ -934,7 +940,8 @@ impl DialupApp {
             ip_panel: IpPanelState::new(),
             lobby_preview: LobbyCameraPreview::new(),
             last_window_theme: None,
-            fps: 6,
+            selected_tier: BandwidthTier::V90Dialup,
+            fps: BandwidthTier::V90Dialup.profile().default_fps,
             cameras,
             selected_camera: 0,
             mics,
@@ -985,14 +992,21 @@ impl DialupApp {
             .unwrap_or((None, false));
 
         let mode = self.mode;
-        let fps = self.fps;
+        let selected_tier = self.selected_tier;
+        let selected_profile = selected_tier.profile();
+        let fps = self.fps.clamp(1, selected_profile.max_fps);
         let cancel = Arc::new(AtomicBool::new(false));
         let audio_muted = Arc::new(AtomicBool::new(false));
         let video_enabled = Arc::new(AtomicBool::new(true));
         let connected = Arc::new(AtomicBool::new(false));
         let (chat_tx, chat_outbound_rx) = mpsc::channel::<(u32, String)>(64);
         let (chat_event_tx, mut chat_event_rx) = mpsc::channel::<ChatEvent>(64);
-        let live_stats = Arc::new(Mutex::new(LiveCallSnapshot::default()));
+        let live_stats = Arc::new(Mutex::new(LiveCallSnapshot {
+            wire_budget_bps: selected_profile.wire_budget_bps,
+            requested_tier: selected_tier,
+            negotiated_tier: selected_tier,
+            ..Default::default()
+        }));
         let initial_status = match mode {
             CallMode::Host => format!("Listening on {addr}..."),
             CallMode::Join => format!("Connecting to {addr}..."),
@@ -1003,6 +1017,8 @@ impl DialupApp {
             latest_frame: Mutex::new(None),
             latest_local_frame: Arc::new(Mutex::new(None)),
             live_stats: Arc::clone(&live_stats),
+            requested_tier: selected_tier,
+            negotiated_tier: Mutex::new(None),
             chat_events: Mutex::new(VecDeque::new()),
             finished: AtomicBool::new(false),
         });
@@ -1032,16 +1048,39 @@ impl DialupApp {
 
                 rt.block_on(async move {
                     let mut preview_video_rx: Option<mpsc::Receiver<Yuv420Frame>> = None;
+                    let mut preview_cap_handle: Option<std::thread::JoinHandle<()>> = None;
                     let peer_result = match mode {
                         CallMode::Host => match PeerListener::bind(addr).await {
                             Ok((listener, local)) => {
                                 *shared_bg.status.lock().unwrap() =
                                     format!("Listening on {local} — waiting for peer...");
                                 ctx_bg.request_repaint();
-                                let mut rx =
-                                    open_video_source(camera_path.as_deref(), fps.clamp(1, 10));
+                                let preview_cfg =
+                                    VideoCaptureConfig::from_tier(&selected_profile, fps);
+                                let mut rx = match camera_path.as_deref() {
+                                    Some(path) => match spawn_v4l_capture_handle_with_config(
+                                        path,
+                                        preview_cfg,
+                                    ) {
+                                        Ok((r, h)) => {
+                                            preview_cap_handle = Some(h);
+                                            r
+                                        }
+                                        Err(_) => spawn_synthetic_video_sized(
+                                            preview_cfg.dst_w,
+                                            preview_cfg.dst_h,
+                                            preview_cfg.fps,
+                                        ),
+                                    },
+                                    None => spawn_synthetic_video_sized(
+                                        preview_cfg.dst_w,
+                                        preview_cfg.dst_h,
+                                        preview_cfg.fps,
+                                    ),
+                                };
                                 let mut rx_open = true;
-                                let mut accept_fut = Box::pin(listener.accept());
+                                let mut accept_fut =
+                                    Box::pin(listener.accept_with_tier(selected_tier));
                                 let res = loop {
                                     tokio::select! {
                                         res = &mut accept_fut => break res,
@@ -1074,7 +1113,8 @@ impl DialupApp {
                             Err(e) => Err(e),
                         },
                         CallMode::Join => {
-                            let mut conn_fut = Box::pin(PeerConnection::connect(addr));
+                            let mut conn_fut =
+                                Box::pin(PeerConnection::connect_with_tier(addr, selected_tier));
                             loop {
                                 tokio::select! {
                                     res = &mut conn_fut => break res,
@@ -1091,6 +1131,10 @@ impl DialupApp {
                     let peer = match peer_result {
                         Ok(p) => p,
                         Err(e) => {
+                            drop(preview_video_rx);
+                            if let Some(h) = preview_cap_handle {
+                                let _ = h.join();
+                            }
                             if !cancel_bg.load(Ordering::Relaxed) {
                                 *shared_bg.error.lock().unwrap() = Some(format!("{e}"));
                             }
@@ -1100,8 +1144,26 @@ impl DialupApp {
                         }
                     };
 
+                    let negotiated_tier = peer.negotiated_tier();
+                    let negotiated_profile = negotiated_tier.profile();
+                    if negotiated_tier != selected_tier {
+                        // Drop preview stream and join its thread so V4L2 device is released
+                        // before `run_video_call` reopens it at the negotiated resolution.
+                        drop(preview_video_rx.take());
+                        if let Some(h) = preview_cap_handle.take() {
+                            let _ = h.join();
+                        }
+                    }
+
+                    *shared_bg.negotiated_tier.lock().unwrap() = Some(negotiated_tier);
+                    if let Ok(mut s) = shared_bg.live_stats.lock() {
+                        s.negotiated_tier = negotiated_tier;
+                        s.requested_tier = selected_tier;
+                        s.wire_budget_bps = negotiated_profile.wire_budget_bps;
+                    }
                     connected_bg.store(true, Ordering::Relaxed);
-                    *shared_bg.status.lock().unwrap() = format!("Connected to {}", peer.remote_addr());
+                    *shared_bg.status.lock().unwrap() =
+                        format!("Connected to {}", peer.remote_addr());
                     ctx_bg.request_repaint();
 
                     let (frame_tx, mut frame_rx) = mpsc::channel::<Yuv420Frame>(4);
@@ -1138,6 +1200,7 @@ impl DialupApp {
                         mic_source,
                         synthetic_audio,
                         fps,
+                        requested_tier: selected_tier,
                         duration: None,
                         cancel: Arc::clone(&cancel_bg),
                         audio_muted: Arc::clone(&audio_muted_bg),
@@ -1176,14 +1239,15 @@ impl DialupApp {
             chat_tx,
             shared,
             connected,
+            remote_size: (selected_profile.video_width, selected_profile.video_height),
             texture: None,
-            rgba_buf: vec![0u8; DEFAULT_WIDTH * DEFAULT_HEIGHT * 4],
-            upscaled_rgba_buf: vec![
-                0u8;
-                DEFAULT_WIDTH * REMOTE_UPSCALE * DEFAULT_HEIGHT * REMOTE_UPSCALE * 4
-            ],
+            rgba_buf: vec![0u8; selected_profile.video_width * selected_profile.video_height * 4],
+            upscaled_rgba_buf: Vec::new(),
             local_texture: None,
-            local_rgba_buf: vec![0u8; DEFAULT_WIDTH * DEFAULT_HEIGHT * 4],
+            local_rgba_buf: vec![
+                0u8;
+                selected_profile.video_width * selected_profile.video_height * 4
+            ],
         });
     }
 
@@ -1194,7 +1258,7 @@ impl DialupApp {
             .show(ui, |ui| {
                 ui.vertical_centered(|ui| {
                     ui.add_space(4.0);
-                    ui.label("Pure-Rust AV2 + Opus video calls for V.90 33.6k/56k dialup");
+                    ui.label("Pure-Rust AV2 + Opus video calls — tuned for V.90 dialup, scalable to 50 Mbps");
                     ui.add_space(12.0);
                 });
 
@@ -1293,8 +1357,35 @@ impl DialupApp {
                                 });
                             ui.end_row();
 
+                            ui.label("Bandwidth Tier:");
+                            ui.vertical(|ui| {
+                                let prev_tier = self.selected_tier;
+                                egui::ComboBox::from_id_salt("tier_select")
+                                    .width(combo_w)
+                                    .selected_text(self.selected_tier.label())
+                                    .show_ui(ui, |ui| {
+                                        for tier in BandwidthTier::ALL {
+                                            ui.selectable_value(
+                                                &mut self.selected_tier,
+                                                tier,
+                                                format!("{}  —  {}", tier.label(), tier.short_summary()),
+                                            );
+                                        }
+                                    });
+                                if self.selected_tier != prev_tier {
+                                    self.fps = self.selected_tier.profile().default_fps;
+                                }
+                                ui.colored_label(
+                                    egui::Color32::from_gray(150),
+                                    self.selected_tier.short_summary(),
+                                );
+                            });
+                            ui.end_row();
+
                             ui.label("Target FPS:");
-                            ui.add(egui::Slider::new(&mut self.fps, 1..=10).suffix(" fps"));
+                            let max_fps = self.selected_tier.profile().max_fps;
+                            self.fps = self.fps.clamp(1, max_fps);
+                            ui.add(egui::Slider::new(&mut self.fps, 1..=max_fps).suffix(" fps"));
                             ui.end_row();
                         });
                 });
@@ -1562,6 +1653,22 @@ impl DialupApp {
                 };
                 ui.strong(format!("[{mode_tag}] {}", active.addr_label));
                 ui.separator();
+                let negotiated = *active.shared.negotiated_tier.lock().unwrap();
+                match negotiated {
+                    Some(neg) => {
+                        ui.label(format!("Tier: {}", neg.label()));
+                        if neg < active.shared.requested_tier {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(235, 160, 80),
+                                "(capped by peer)",
+                            );
+                        }
+                    }
+                    None => {
+                        ui.label(format!("Tier: {}", active.shared.requested_tier.label()));
+                    }
+                }
+                ui.separator();
                 ui.label(&status);
                 if active.mode == CallMode::Host && !is_connected {
                     ui.separator();
@@ -1571,27 +1678,37 @@ impl DialupApp {
             ui.separator();
 
             // Upload latest decoded remote frame into the persistent egui texture.
-            if let Some(frame) = active.shared.latest_frame.lock().unwrap().take()
-                && frame.width * frame.height * 4 == active.rgba_buf.len()
-            {
-                yuv420_to_rgba(&frame, &mut active.rgba_buf);
-                let up_w = frame.width * REMOTE_UPSCALE;
-                let up_h = frame.height * REMOTE_UPSCALE;
-                if active.upscaled_rgba_buf.len() != up_w * up_h * 4 {
-                    active.upscaled_rgba_buf.resize(up_w * up_h * 4, 255);
+            if let Some(frame) = active.shared.latest_frame.lock().unwrap().take() {
+                active.remote_size = (frame.width, frame.height);
+                let rgba_len = frame.width * frame.height * 4;
+                if active.rgba_buf.len() != rgba_len {
+                    active.rgba_buf.resize(rgba_len, 255);
                 }
-                upscale_rgba_bicubic(
-                    &active.rgba_buf,
-                    frame.width,
-                    frame.height,
-                    &mut active.upscaled_rgba_buf,
-                    up_w,
-                    up_h,
-                );
-                let img = egui::ColorImage::from_rgba_unmultiplied(
-                    [up_w, up_h],
-                    &active.upscaled_rgba_buf,
-                );
+                yuv420_to_rgba(&frame, &mut active.rgba_buf);
+                let img = if frame.width <= DEFAULT_WIDTH {
+                    let up_w = frame.width * REMOTE_UPSCALE;
+                    let up_h = frame.height * REMOTE_UPSCALE;
+                    if active.upscaled_rgba_buf.len() != up_w * up_h * 4 {
+                        active.upscaled_rgba_buf.resize(up_w * up_h * 4, 255);
+                    }
+                    upscale_rgba_bicubic(
+                        &active.rgba_buf,
+                        frame.width,
+                        frame.height,
+                        &mut active.upscaled_rgba_buf,
+                        up_w,
+                        up_h,
+                    );
+                    egui::ColorImage::from_rgba_unmultiplied(
+                        [up_w, up_h],
+                        &active.upscaled_rgba_buf,
+                    )
+                } else {
+                    egui::ColorImage::from_rgba_unmultiplied(
+                        [frame.width, frame.height],
+                        &active.rgba_buf,
+                    )
+                };
                 if let Some(tex) = &mut active.texture {
                     tex.set(img, egui::TextureOptions::LINEAR);
                 } else {
@@ -1605,9 +1722,11 @@ impl DialupApp {
 
             // Upload latest local webcam frame into the PiP self-view texture.
             if video_enabled {
-                if let Some(frame) = active.shared.latest_local_frame.lock().unwrap().take()
-                    && frame.width * frame.height * 4 == active.local_rgba_buf.len()
-                {
+                if let Some(frame) = active.shared.latest_local_frame.lock().unwrap().take() {
+                    let rgba_len = frame.width * frame.height * 4;
+                    if active.local_rgba_buf.len() != rgba_len {
+                        active.local_rgba_buf.resize(rgba_len, 255);
+                    }
                     yuv420_to_rgba(&frame, &mut active.local_rgba_buf);
                     let img = egui::ColorImage::from_rgba_unmultiplied(
                         [frame.width, frame.height],
@@ -1731,13 +1850,19 @@ impl DialupApp {
                         }
                     });
                     ui.add_space(4.0);
+                    let budget_bps = if stats.wire_budget_bps > 0 {
+                        stats.wire_budget_bps
+                    } else {
+                        active.shared.requested_tier.profile().wire_budget_bps
+                    };
                     ui.add(
                         egui::Label::new(format!(
-                            "Wire: {:.1} / 27.0 kbps  |  Audio: {}/{}  |  Video: {:.1}k tx {} (I:{} P:{})",
-                            stats.wire_kbps,
+                            "Wire: {} / {}  |  Audio: {}/{}  |  Video: {} tx {} (I:{} P:{})",
+                            format_bps(stats.wire_kbps * 1_000.0),
+                            format_bps(budget_bps as f64),
                             stats.audio_tx,
                             stats.audio_rx,
-                            stats.video_target_kbps,
+                            format_bps(stats.video_target_kbps * 1_000.0),
                             stats.video_tx,
                             stats.video_rx_i,
                             stats.video_rx_p,
@@ -1748,10 +1873,11 @@ impl DialupApp {
 
             let avail_h = ui.available_height().max(40.0);
             let avail_w = ui.available_width().max(40.0);
-            let scale = (avail_w / DEFAULT_WIDTH as f32)
-                .min(avail_h / DEFAULT_HEIGHT as f32)
-                .clamp(0.5, 4.0);
-            let disp_size = egui::vec2(DEFAULT_WIDTH as f32 * scale, DEFAULT_HEIGHT as f32 * scale);
+            let (rw, rh) = active.remote_size;
+            let rw_f = rw.max(1) as f32;
+            let rh_f = rh.max(1) as f32;
+            let scale = (avail_w / rw_f).min(avail_h / rh_f).clamp(0.1, 4.0);
+            let disp_size = egui::vec2(rw_f * scale, rh_f * scale);
 
             let video_rect = ui
                 .vertical_centered(|ui| {

@@ -13,28 +13,35 @@ use opus2::{
 use pulseaudio::{AsPlaybackSource, Client as PulseClient, PlaybackStream, RecordStream, protocol as pa};
 use tokio::sync::mpsc;
 
+use crate::tier::AudioTierConfig;
+
 pub const SAMPLE_RATE: u32 = 16_000;
 /// 60 ms Opus sub-frame at 16 kHz mono = 960 samples.
 pub const OPUS_FRAME_SAMPLES: usize = (SAMPLE_RATE as usize * 60) / 1000;
 /// 120 ms packet frame (2 × 60 ms Opus frames = 12 × 10 ms AEC3 sub-frames) = 1920 samples.
 pub const FRAME_SAMPLES: usize = OPUS_FRAME_SAMPLES * 2;
-/// 10 ms AEC3 sub-frame at 16 kHz mono = 160 samples.
-pub const AEC_SUBFRAME_SAMPLES: usize = (SAMPLE_RATE as usize * 10) / 1000;
 pub const TARGET_OPUS_BITRATE: i32 = 9_000;
-/// Expected worst-case audio payload budget inside a 120 ms packet during active speech.
-pub const SPEECH_AUDIO_BUDGET_BYTES: usize = (TARGET_OPUS_BITRATE as usize / 8) * 120 / 1000 + 15;
 pub const MAX_PACKET_BYTES: usize = 512;
 
 /// Pure-Rust WebRTC AEC3 + HPF + NS + AGC2 pipeline operating on 10 ms sub-frames
-/// bundled inside 120 ms call frames.
+/// bundled inside call packets (16 kHz–48 kHz mono).
 pub struct EchoCanceller {
     pipeline: LinearPipeline,
-    scratch: [f32; AEC_SUBFRAME_SAMPLES],
+    aec_subframe_samples: usize,
+    scratch: Vec<f32>,
 }
 
 impl EchoCanceller {
     pub fn new(initial_delay_ms: i32) -> Result<Self, Box<dyn std::error::Error>> {
-        let format = AudioFormat::ten_ms(SAMPLE_RATE, 1);
+        Self::new_with_rate(SAMPLE_RATE, initial_delay_ms)
+    }
+
+    pub fn new_with_rate(
+        sample_rate: u32,
+        initial_delay_ms: i32,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let format = AudioFormat::ten_ms(sample_rate, 1);
+        let aec_subframe_samples = (sample_rate / 100) as usize;
         let pipeline = linear::builder(format, format)
             .initial_delay_ms(initial_delay_ms)
             .enable_high_pass_filter(true)
@@ -43,25 +50,27 @@ impl EchoCanceller {
             .build()?;
         Ok(Self {
             pipeline,
-            scratch: [0.0; AEC_SUBFRAME_SAMPLES],
+            aec_subframe_samples,
+            scratch: vec![0.0; aec_subframe_samples],
         })
     }
 
-    /// Processes a 120 ms frame (`render` = far-end speaker audio, `capture` = mic audio)
-    /// in twelve 10 ms AEC3 sub-frames, writing echo-cancelled output to `out`.
+    /// Processes a packet frame (`render` = far-end speaker audio, `capture` = mic audio)
+    /// in 10 ms AEC3 sub-frames, writing echo-cancelled output to `out`.
     pub fn process_frame(
         &mut self,
         render: &[f32],
         capture: &[f32],
         out: &mut [f32],
     ) -> Result<(), Box<dyn std::error::Error>> {
-        assert_eq!(render.len(), FRAME_SAMPLES);
-        assert_eq!(capture.len(), FRAME_SAMPLES);
-        assert_eq!(out.len(), FRAME_SAMPLES);
+        assert_eq!(render.len(), capture.len());
+        assert_eq!(render.len(), out.len());
+        assert_eq!(render.len() % self.aec_subframe_samples, 0);
 
-        for chunk in 0..(FRAME_SAMPLES / AEC_SUBFRAME_SAMPLES) {
-            let start = chunk * AEC_SUBFRAME_SAMPLES;
-            let end = start + AEC_SUBFRAME_SAMPLES;
+        let sub = self.aec_subframe_samples;
+        for chunk in 0..(render.len() / sub) {
+            let start = chunk * sub;
+            let end = start + sub;
             self.pipeline.handle_render_frame(&render[start..end])?;
             let produced = self
                 .pipeline
@@ -85,30 +94,59 @@ fn rms_f32(samples: &[f32]) -> f32 {
     (samples.iter().map(|&x| x * x).sum::<f32>() / samples.len() as f32).sqrt()
 }
 
-/// Pure-Rust Opus encoder (`opus2` with `backend-mousiki`), tuned for 16 kHz mono VoIP
-/// at 9 kbps wideband, packing two 60 ms frames into each 120 ms UDP packet with DTX enabled.
+fn opus_frame_size(subframe_ms: u32) -> FrameSize {
+    match subframe_ms {
+        20 => FrameSize::Ms20,
+        40 => FrameSize::Ms40,
+        _ => FrameSize::Ms60,
+    }
+}
+
+/// Pure-Rust Opus encoder (`opus2` with `backend-mousiki`), supporting both the tuned V.90
+/// dialup layout (16 kHz mono, 2 × 60 ms @ 9 kbps wideband) and higher-tier single-frame packets.
 pub struct AudioEncoder {
     encoder: OpusEncoder,
+    subframe_samples: usize,
+    subframes_per_packet: usize,
     sub_a: [u8; 255],
     sub_b: [u8; 255],
-    zeros: [f32; OPUS_FRAME_SAMPLES],
+    zeros: Vec<f32>,
 }
 
 impl AudioEncoder {
     pub fn new(bitrate_bps: i32, dtx: bool) -> Result<Self, Box<dyn std::error::Error>> {
-        let mut encoder = OpusEncoder::new(SAMPLE_RATE, Channels::Mono, Application::Voip)?;
-        encoder.set_bitrate(Bitrate::Bits(bitrate_bps))?;
+        Self::new_with_config(
+            AudioTierConfig {
+                sample_rate: SAMPLE_RATE,
+                bitrate_bps,
+                bandwidth: Bandwidth::Wideband,
+                subframe_ms: 60,
+                subframes_per_packet: 2,
+            },
+            dtx,
+        )
+    }
+
+    pub fn new_with_config(
+        cfg: AudioTierConfig,
+        dtx: bool,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let mut encoder = OpusEncoder::new(cfg.sample_rate, Channels::Mono, Application::Voip)?;
+        encoder.set_bitrate(Bitrate::Bits(cfg.bitrate_bps))?;
         encoder.set_vbr(true)?;
         encoder.set_vbr_constraint(true)?;
         encoder.set_dtx(dtx)?;
-        encoder.set_expert_frame_duration(FrameSize::Ms60)?;
-        encoder.set_max_bandwidth(Bandwidth::Wideband)?;
+        encoder.set_expert_frame_duration(opus_frame_size(cfg.subframe_ms))?;
+        encoder.set_max_bandwidth(cfg.bandwidth)?;
         encoder.set_complexity(10)?;
+        let subframe_samples = cfg.subframe_samples();
         Ok(Self {
             encoder,
+            subframe_samples,
+            subframes_per_packet: cfg.subframes_per_packet,
             sub_a: [0u8; 255],
             sub_b: [0u8; 255],
-            zeros: [0.0; OPUS_FRAME_SAMPLES],
+            zeros: vec![0.0; subframe_samples],
         })
     }
 
@@ -116,26 +154,41 @@ impl AudioEncoder {
         Ok(self.encoder.get_bandwidth()?)
     }
 
-    /// Encodes 120 ms (`1920` samples) as `[len0: u8][opus0][opus1]`.
+    /// Encodes one packet frame.
+    /// - `subframes_per_packet == 2`: packs as `[len0: u8][opus0][opus1]`.
+    /// - `subframes_per_packet == 1`: writes raw single Opus frame with no length prefix.
     /// Returns `(total_bytes, all_dtx)` so callers can suppress silent UDP packets.
     pub fn encode_float(
         &mut self,
         pcm: &[f32],
         out: &mut [u8],
     ) -> Result<(usize, bool), Box<dyn std::error::Error>> {
-        assert_eq!(pcm.len(), FRAME_SAMPLES);
-        let in0 = if rms_f32(&pcm[..OPUS_FRAME_SAMPLES]) < SILENCE_GATE_RMS {
+        let sub = self.subframe_samples;
+        assert_eq!(pcm.len(), sub * self.subframes_per_packet);
+
+        if self.subframes_per_packet == 1 {
+            let input = if rms_f32(&pcm[..sub]) < SILENCE_GATE_RMS {
+                &self.zeros[..]
+            } else {
+                &pcm[..sub]
+            };
+            let n = self.encoder.encode_float(input, out)?;
+            let dtx = self.encoder.get_in_dtx().unwrap_or(false) || n <= 2;
+            return Ok((n, dtx));
+        }
+
+        let in0 = if rms_f32(&pcm[..sub]) < SILENCE_GATE_RMS {
             &self.zeros[..]
         } else {
-            &pcm[..OPUS_FRAME_SAMPLES]
+            &pcm[..sub]
         };
         let n0 = self.encoder.encode_float(in0, &mut self.sub_a)?;
         let dtx0 = self.encoder.get_in_dtx().unwrap_or(false) || n0 <= 2;
 
-        let in1 = if rms_f32(&pcm[OPUS_FRAME_SAMPLES..]) < SILENCE_GATE_RMS {
+        let in1 = if rms_f32(&pcm[sub..]) < SILENCE_GATE_RMS {
             &self.zeros[..]
         } else {
-            &pcm[OPUS_FRAME_SAMPLES..]
+            &pcm[sub..]
         };
         let n1 = self.encoder.encode_float(in1, &mut self.sub_b)?;
         let dtx1 = self.encoder.get_in_dtx().unwrap_or(false) || n1 <= 2;
@@ -151,24 +204,47 @@ impl AudioEncoder {
     }
 }
 
-/// Pure-Rust Opus decoder with packet-loss concealment (PLC) for 120 ms (2 × 60 ms) packets.
+/// Pure-Rust Opus decoder with packet-loss concealment (PLC) matching `AudioEncoder`.
 pub struct AudioDecoder {
     decoder: OpusDecoder,
+    subframe_samples: usize,
+    subframes_per_packet: usize,
 }
 
 impl AudioDecoder {
     pub fn new() -> Result<Self, Box<dyn std::error::Error>> {
-        let decoder = OpusDecoder::new(SAMPLE_RATE, Channels::Mono)?;
-        Ok(Self { decoder })
+        Self::new_with_config(AudioTierConfig {
+            sample_rate: SAMPLE_RATE,
+            bitrate_bps: TARGET_OPUS_BITRATE,
+            bandwidth: Bandwidth::Wideband,
+            subframe_ms: 60,
+            subframes_per_packet: 2,
+        })
     }
 
-    /// Pass `Some(bytes)` (`[len0: u8][opus0][opus1]`) for normal decode, or `None` for Opus PLC.
+    pub fn new_with_config(cfg: AudioTierConfig) -> Result<Self, Box<dyn std::error::Error>> {
+        let decoder = OpusDecoder::new(cfg.sample_rate, Channels::Mono)?;
+        Ok(Self {
+            decoder,
+            subframe_samples: cfg.subframe_samples(),
+            subframes_per_packet: cfg.subframes_per_packet,
+        })
+    }
+
+    /// Pass `Some(bytes)` for normal decode, or `None` for Opus PLC.
     pub fn decode_float(
         &mut self,
         packet: Option<&[u8]>,
         out: &mut [f32],
     ) -> Result<usize, Box<dyn std::error::Error>> {
-        assert_eq!(out.len(), FRAME_SAMPLES);
+        let sub = self.subframe_samples;
+        assert_eq!(out.len(), sub * self.subframes_per_packet);
+
+        if self.subframes_per_packet == 1 {
+            let input = packet.unwrap_or(&[]);
+            return Ok(self.decoder.decode_float(input, out, false)?);
+        }
+
         match packet {
             Some(bytes) if !bytes.is_empty() => {
                 let len0 = bytes[0] as usize;
@@ -177,21 +253,17 @@ impl AudioDecoder {
                     let s1 = &bytes[1 + len0..];
                     let n0 = self
                         .decoder
-                        .decode_float(s0, &mut out[..OPUS_FRAME_SAMPLES], false)?;
+                        .decode_float(s0, &mut out[..sub], false)?;
                     let n1 = self
                         .decoder
-                        .decode_float(s1, &mut out[OPUS_FRAME_SAMPLES..], false)?;
+                        .decode_float(s1, &mut out[sub..], false)?;
                     return Ok(n0 + n1);
                 }
             }
             _ => {}
         }
-        let n0 = self
-            .decoder
-            .decode_float(&[], &mut out[..OPUS_FRAME_SAMPLES], false)?;
-        let n1 = self
-            .decoder
-            .decode_float(&[], &mut out[OPUS_FRAME_SAMPLES..], false)?;
+        let n0 = self.decoder.decode_float(&[], &mut out[..sub], false)?;
+        let n1 = self.decoder.decode_float(&[], &mut out[sub..], false)?;
         Ok(n0 + n1)
     }
 }
@@ -204,6 +276,7 @@ pub struct JitterBuffer {
     target_frames: usize,
     max_target_frames: usize,
     max_frames: usize,
+    shrink_after_clean_pops: usize,
     packets: BTreeMap<i32, Vec<u8>>,
     next_seq: Option<u16>,
     last_pushed_seq: Option<u16>,
@@ -226,6 +299,7 @@ impl JitterBuffer {
             target_frames,
             max_target_frames: target_frames,
             max_frames,
+            shrink_after_clean_pops: Self::SHRINK_AFTER_CLEAN_POPS,
             packets: BTreeMap::new(),
             next_seq: None,
             last_pushed_seq: None,
@@ -236,11 +310,22 @@ impl JitterBuffer {
     }
 
     pub fn dialup_default() -> Self {
+        Self::for_packet_ms(120)
+    }
+
+    pub fn for_packet_ms(packet_ms: u32) -> Self {
+        let (min_target, max_target, max_frames, shrink_after) = match packet_ms {
+            0..=25 => (2, 5, 16, 200),
+            26..=45 => (1, 3, 10, 100),
+            46..=80 => (1, 3, 8, 66),
+            _ => (1, 2, Self::DEFAULT_MAX_FRAMES, Self::SHRINK_AFTER_CLEAN_POPS),
+        };
         Self {
-            min_target_frames: 1,
-            target_frames: 1,
-            max_target_frames: 2,
-            max_frames: Self::DEFAULT_MAX_FRAMES,
+            min_target_frames: min_target,
+            target_frames: min_target,
+            max_target_frames: max_target,
+            max_frames,
+            shrink_after_clean_pops: shrink_after,
             packets: BTreeMap::new(),
             next_seq: None,
             last_pushed_seq: None,
@@ -351,7 +436,7 @@ impl JitterBuffer {
             Some(pkt) => {
                 self.consecutive_misses = 0;
                 self.clean_pops += 1;
-                if self.clean_pops >= Self::SHRINK_AFTER_CLEAN_POPS
+                if self.clean_pops >= self.shrink_after_clean_pops
                     && self.target_frames > self.min_target_frames
                 {
                     self.target_frames -= 1;
@@ -393,22 +478,37 @@ pub struct AudioHandles {
 
 /// Spawns synthetic 16 kHz mono audio (alternating 2 s speech-band tone / 2 s silence for DTX testing).
 pub fn spawn_synthetic_audio() -> AudioHandles {
+    spawn_synthetic_audio_with_config(AudioTierConfig {
+        sample_rate: SAMPLE_RATE,
+        bitrate_bps: TARGET_OPUS_BITRATE,
+        bandwidth: Bandwidth::Wideband,
+        subframe_ms: 60,
+        subframes_per_packet: 2,
+    })
+}
+
+/// Spawns synthetic mono audio matching the tier's sample rate and packet duration.
+pub fn spawn_synthetic_audio_with_config(cfg: AudioTierConfig) -> AudioHandles {
     let (capture_tx, capture_rx) = mpsc::channel::<Vec<f32>>(8);
     let (playback_tx, mut playback_rx) = mpsc::channel::<Vec<f32>>(8);
     let playback_count = Arc::new(AtomicUsize::new(0));
     let playback_count_sink = Arc::clone(&playback_count);
+    let frame_samples = cfg.packet_samples();
+    let packet_ms = cfg.packet_ms();
+    let sample_rate = cfg.sample_rate;
+    let active_toggle_frames = (2_000 / packet_ms).max(1) as usize;
 
     tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_millis(120));
+        let mut tick = tokio::time::interval(Duration::from_millis(packet_ms as u64));
         let mut sample_idx = 0usize;
         let mut frame_idx = 0usize;
         loop {
             tick.tick().await;
-            let active = (frame_idx / 17).is_multiple_of(2); // ~2 s active, ~2 s silence
-            let mut frame = vec![0.0f32; FRAME_SAMPLES];
+            let active = (frame_idx / active_toggle_frames).is_multiple_of(2);
+            let mut frame = vec![0.0f32; frame_samples];
             for sample in &mut frame {
                 if active {
-                    let t = sample_idx as f32 / SAMPLE_RATE as f32;
+                    let t = sample_idx as f32 / sample_rate as f32;
                     *sample = 0.22 * (TAU * 280.0 * t).sin() * (0.6 + 0.4 * (TAU * 3.5 * t).sin());
                 }
                 sample_idx += 1;
@@ -486,19 +586,37 @@ pub async fn list_microphones() -> Vec<MicDevice> {
 pub async fn spawn_pulse_audio(
     source_name: Option<&str>,
 ) -> Result<AudioHandles, Box<dyn std::error::Error + Send + Sync>> {
+    spawn_pulse_audio_with_config(
+        source_name,
+        AudioTierConfig {
+            sample_rate: SAMPLE_RATE,
+            bitrate_bps: TARGET_OPUS_BITRATE,
+            bandwidth: Bandwidth::Wideband,
+            subframe_ms: 60,
+            subframes_per_packet: 2,
+        },
+    )
+    .await
+}
+
+/// Connects to PulseAudio / PipeWire-Pulse configured for the negotiated tier's sample rate and packet duration.
+pub async fn spawn_pulse_audio_with_config(
+    source_name: Option<&str>,
+    cfg: AudioTierConfig,
+) -> Result<AudioHandles, Box<dyn std::error::Error + Send + Sync>> {
     let client = PulseClient::from_env(c"dialupcomm")?;
     let spec = pa::SampleSpec {
         format: pa::SampleFormat::Float32Le,
         channels: 1,
-        sample_rate: SAMPLE_RATE,
+        sample_rate: cfg.sample_rate,
     };
 
-    // 16 kHz mono f32 = 4 B/sample = 64 B/ms.
-    const BYTES_PER_MS: u32 = (SAMPLE_RATE * 4) / 1000;
+    let bytes_per_ms: u32 = (cfg.sample_rate * 4) / 1000;
+    let frame_samples = cfg.packet_samples();
 
-    // Capture stream -> accumulate raw f32 LE bytes into 1920-sample (120 ms) frames.
+    // Capture stream -> accumulate raw f32 LE bytes into `frame_samples`-sample frames.
     let (capture_tx, capture_rx) = mpsc::channel::<Vec<f32>>(8);
-    let mut cap_accum: Vec<f32> = Vec::with_capacity(FRAME_SAMPLES * 2);
+    let mut cap_accum: Vec<f32> = Vec::with_capacity(frame_samples * 2);
     let mut leftover_bytes: Vec<u8> = Vec::with_capacity(4);
     let record_cb = move |bytes: &[u8]| {
         leftover_bytes.extend_from_slice(bytes);
@@ -507,8 +625,8 @@ pub async fn spawn_pulse_audio(
             cap_accum.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
         }
         leftover_bytes.drain(..full_floats * 4);
-        while cap_accum.len() >= FRAME_SAMPLES {
-            let frame: Vec<f32> = cap_accum.drain(..FRAME_SAMPLES).collect();
+        while cap_accum.len() >= frame_samples {
+            let frame: Vec<f32> = cap_accum.drain(..frame_samples).collect();
             let _ = capture_tx.try_send(frame);
         }
     };
@@ -521,8 +639,8 @@ pub async fn spawn_pulse_audio(
         sample_spec: spec.clone(),
         channel_map: pa::ChannelMap::mono(),
         buffer_attr: pa::stream::BufferAttr {
-            max_length: 80 * BYTES_PER_MS,
-            fragment_size: 20 * BYTES_PER_MS,
+            max_length: 80 * bytes_per_ms,
+            fragment_size: 20 * bytes_per_ms,
             ..Default::default()
         },
         flags: pa::stream::StreamFlags {
@@ -533,11 +651,11 @@ pub async fn spawn_pulse_audio(
     };
     let record_stream = client.create_record_stream(rec_params, record_cb).await?;
 
-    // Playback stream <- drain 1920-sample (120 ms) frames into raw f32 LE bytes.
+    // Playback stream <- drain `frame_samples`-sample frames into raw f32 LE bytes.
     let (playback_tx, mut playback_rx) = mpsc::channel::<Vec<f32>>(8);
     let playback_count = Arc::new(AtomicUsize::new(0));
     let playback_count_cb = Arc::clone(&playback_count);
-    let play_queue = Arc::new(Mutex::new(VecDeque::<f32>::with_capacity(FRAME_SAMPLES * 4)));
+    let play_queue = Arc::new(Mutex::new(VecDeque::<f32>::with_capacity(frame_samples * 4)));
     let play_queue_drain = Arc::clone(&play_queue);
 
     tokio::spawn(async move {
@@ -545,7 +663,7 @@ pub async fn spawn_pulse_audio(
             playback_count_cb.fetch_add(1, Ordering::Relaxed);
             if let Ok(mut q) = play_queue_drain.lock() {
                 q.extend(frame);
-                while q.len() > FRAME_SAMPLES * 4 {
+                while q.len() > frame_samples * 4 {
                     q.pop_front();
                 }
             }
@@ -580,10 +698,10 @@ pub async fn spawn_pulse_audio(
         sample_spec: spec,
         channel_map: pa::ChannelMap::mono(),
         buffer_attr: pa::stream::BufferAttr {
-            max_length: 160 * BYTES_PER_MS,
-            target_length: 60 * BYTES_PER_MS,
-            pre_buffering: 40 * BYTES_PER_MS,
-            minimum_request_length: 20 * BYTES_PER_MS,
+            max_length: 160 * bytes_per_ms,
+            target_length: 60 * bytes_per_ms,
+            pre_buffering: 40 * bytes_per_ms,
+            minimum_request_length: 20 * bytes_per_ms,
             ..Default::default()
         },
         flags: pa::stream::StreamFlags {

@@ -18,14 +18,22 @@ pub struct WirePacer {
 
 impl WirePacer {
     pub fn new(target_wire_bps: u64) -> Self {
+        // Tight ~2-datagram burst ceiling so we never flood a dialup modem queue.
+        Self::with_burst(target_wire_bps, 800.0, MAX_DATAGRAM_PAYLOAD)
+    }
+
+    pub fn with_burst(
+        target_wire_bps: u64,
+        max_burst_bytes: f64,
+        max_datagram_payload: usize,
+    ) -> Self {
         let now = Instant::now();
         let bytes_per_sec = target_wire_bps as f64 / 8.0;
-        // Tight ~2-datagram burst ceiling so we never flood a dialup modem queue.
-        let max_burst_bytes = 800.0;
+        let max_burst_bytes = max_burst_bytes.max(max_datagram_payload as f64 + ESTIMATED_OVERHEAD_BYTES as f64);
         Self {
             bytes_per_sec,
             max_burst_bytes,
-            min_audio_debt_bytes: -(MAX_DATAGRAM_PAYLOAD as f64 + ESTIMATED_OVERHEAD_BYTES as f64),
+            min_audio_debt_bytes: -(max_datagram_payload as f64 + ESTIMATED_OVERHEAD_BYTES as f64),
             tokens: max_burst_bytes,
             last_refill: now,
             started_at: now,
@@ -127,6 +135,9 @@ pub struct VideoBitrateController {
     max_bps: u64,
     current_bps: u64,
     last_applied_bps: u64,
+    safety_margin_bps: f64,
+    min_change_bps: u64,
+    ramp_headroom_margin_bps: f64,
     ema_non_video_bps: f64,
     window_start: Instant,
     window_non_video_bytes: u64,
@@ -135,17 +146,28 @@ pub struct VideoBitrateController {
 }
 
 impl VideoBitrateController {
-    const SAFETY_MARGIN_BPS: f64 = 300.0;
-    const MIN_CHANGE_BPS: u64 = 500;
     const UPDATE_INTERVAL: Duration = Duration::from_millis(500);
 
     pub fn new(initial_bps: u64, min_bps: u64, max_bps: u64, wire_budget_bps: u64) -> Self {
         let clamped = initial_bps.clamp(min_bps, max_bps);
+        let (safety_margin_bps, min_change_bps, ramp_headroom_margin_bps) =
+            if wire_budget_bps <= WIRE_BUDGET_BPS {
+                (300.0, 500, 1_500.0)
+            } else {
+                (
+                    (wire_budget_bps as f64 * 0.012).max(300.0),
+                    (wire_budget_bps / 54).max(500),
+                    (wire_budget_bps as f64 * 0.055).max(1_500.0),
+                )
+            };
         Self {
             min_bps,
             max_bps,
             current_bps: clamped,
             last_applied_bps: clamped,
+            safety_margin_bps,
+            min_change_bps,
+            ramp_headroom_margin_bps,
             ema_non_video_bps: (wire_budget_bps as f64 - clamped as f64).max(0.0),
             window_start: Instant::now(),
             window_non_video_bytes: 0,
@@ -209,12 +231,14 @@ impl VideoBitrateController {
             return None;
         }
 
-        let headroom = (wire_cap_bps as f64 - self.ema_non_video_bps - Self::SAFETY_MARGIN_BPS)
+        let headroom = (wire_cap_bps as f64 - self.ema_non_video_bps - self.safety_margin_bps)
             .clamp(self.min_bps as f64, self.max_bps as f64);
 
         let desired = if stalls > 0 || pacer_fill < 0.15 {
             headroom.min(self.current_bps as f64 * 0.95)
-        } else if pacer_fill > 0.65 && (non_video_bps + video_bps) < (wire_cap_bps as f64 - 1_500.0) {
+        } else if pacer_fill > 0.65
+            && (non_video_bps + video_bps) < (wire_cap_bps as f64 - self.ramp_headroom_margin_bps)
+        {
             self.current_bps as f64 + (headroom - self.current_bps as f64) * 0.75
         } else {
             self.current_bps as f64 * 0.4 + headroom * 0.6
@@ -225,7 +249,7 @@ impl VideoBitrateController {
             .clamp(self.min_bps as f64, self.max_bps as f64) as u64;
         self.current_bps = desired_u64;
 
-        if desired_u64.abs_diff(self.last_applied_bps) >= Self::MIN_CHANGE_BPS {
+        if desired_u64.abs_diff(self.last_applied_bps) >= self.min_change_bps {
             self.last_applied_bps = desired_u64;
             Some(desired_u64)
         } else {

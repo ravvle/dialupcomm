@@ -4,6 +4,7 @@ mod gui;
 mod pacer;
 mod protocol;
 mod testclip;
+mod tier;
 mod transport;
 mod ui;
 mod video;
@@ -19,20 +20,21 @@ use clap::{Parser, Subcommand};
 
 use audio::{
     AudioDecoder, AudioEncoder, EchoCanceller, FRAME_SAMPLES, JitterBuffer, MAX_PACKET_BYTES,
-    SAMPLE_RATE, SPEECH_AUDIO_BUDGET_BYTES, TARGET_OPUS_BITRATE, spawn_pulse_audio,
-    spawn_synthetic_audio,
+    SAMPLE_RATE, TARGET_OPUS_BITRATE, spawn_pulse_audio, spawn_pulse_audio_with_config,
+    spawn_synthetic_audio, spawn_synthetic_audio_with_config,
 };
 use pacer::{VideoBitrateController, WirePacer};
 use protocol::{
     ControlMsg, InnerPacket, KeyframeReassembler, MediaDatagram, ReassembleEvent, VideoChunk,
-    VideoReassembler, WIRE_BUDGET_BPS, chunk_p_frame, full_chunk_mask,
+    VideoReassembler, WIRE_BUDGET_BPS, chunk_p_frame,
 };
+use tier::BandwidthTier;
 use transport::{PeerConnection, PeerListener, PliRateLimiter};
 use ui::{VideoWindowHandle, spawn_headless_sink, spawn_video_window};
 use video::{
-    Av2Decoder, Av2Encoder, DEFAULT_BITRATE_BPS, DEFAULT_HEIGHT, DEFAULT_WIDTH,
-    MAX_VIDEO_BITRATE_BPS, MIN_VIDEO_BITRATE_BPS, RC_BUFFER_MS, TemporalDenoiser, Yuv420Frame,
-    generate_talking_head_frame, open_video_source,
+    Av2Decoder, Av2Encoder, DEFAULT_BITRATE_BPS, DEFAULT_HEIGHT, DEFAULT_WIDTH, RC_BUFFER_MS,
+    TemporalDenoiser, VideoCaptureConfig, Yuv420Frame, generate_talking_head_frame,
+    open_video_source_with_config,
 };
 use std::path::PathBuf;
 
@@ -106,9 +108,12 @@ enum Commands {
         /// Linux V4L2 camera device path
         #[arg(long, default_value = "/dev/video0")]
         video_device: String,
-        /// Target video capture/encode frame rate (1..=10)
+        /// Target video capture/encode frame rate (clamped to tier max)
         #[arg(long, default_value_t = 6)]
         fps: u32,
+        /// Bandwidth tier (14k, v90, 128k, 512k, 2m, 8m, 50m)
+        #[arg(long, default_value = "v90")]
+        tier: String,
         /// Use synthetic audio + talking-head video instead of hardware devices
         #[arg(long)]
         synthetic: bool,
@@ -124,37 +129,71 @@ enum Commands {
 struct InFlightKeyframe {
     frame_id: u16,
     chunks: Vec<VideoChunk>,
-    acked_mask: u32,
+    acked: [u64; 4],
     last_tx: Vec<Option<Instant>>,
 }
 
 impl InFlightKeyframe {
-    fn new(frame_id: u16, payload: &[u8]) -> Self {
-        let chunks = chunk_p_frame(frame_id, payload, 300);
+    fn new(frame_id: u16, payload: &[u8], chunk_bytes: usize) -> Self {
+        let chunks = chunk_p_frame(frame_id, payload, chunk_bytes);
         let len = chunks.len();
         Self {
             frame_id,
             chunks,
-            acked_mask: 0,
+            acked: [0; 4],
             last_tx: vec![None; len],
         }
     }
 
+    #[inline]
+    fn is_acked(&self, idx: usize) -> bool {
+        let word = idx / 64;
+        let bit = idx % 64;
+        (self.acked[word] & (1u64 << bit)) != 0
+    }
+
+    #[inline]
+    fn set_acked(&mut self, idx: usize) {
+        let word = idx / 64;
+        let bit = idx % 64;
+        self.acked[word] |= 1u64 << bit;
+    }
+
     fn is_complete(&self) -> bool {
-        self.acked_mask == full_chunk_mask(self.chunks.len() as u8)
+        (0..self.chunks.len()).all(|i| self.is_acked(i))
     }
 
     fn apply_ack(&mut self, frame_id: u16, received_mask: u32) {
-        if frame_id == self.frame_id {
-            self.acked_mask |= received_mask;
+        if frame_id != self.frame_id {
+            return;
+        }
+        self.acked[0] |= received_mask as u64;
+    }
+
+    fn apply_ack_window(&mut self, frame_id: u16, base_chunk: u8, received_mask: u32) {
+        if frame_id != self.frame_id {
+            return;
+        }
+        if base_chunk == 255 && received_mask == u32::MAX {
+            for i in 0..self.chunks.len() {
+                self.set_acked(i);
+            }
+            return;
+        }
+        for b in 0..32usize {
+            if (received_mask & (1u32 << b)) != 0 {
+                let idx = base_chunk as usize + b;
+                if idx < self.chunks.len() {
+                    self.set_acked(idx);
+                }
+            }
         }
     }
 
     fn next_chunk_to_send(&self, retry_after: Duration) -> Option<usize> {
         let now = Instant::now();
         for (i, last) in self.last_tx.iter().enumerate() {
-            let bit = 1u32 << i;
-            if self.acked_mask & bit != 0 {
+            if self.is_acked(i) {
                 continue;
             }
             match last {
@@ -165,6 +204,16 @@ impl InFlightKeyframe {
         }
         None
     }
+}
+
+/// Pending ACK state for an incomplete incoming keyframe (coalesced onto outgoing packets).
+#[derive(Clone, Copy)]
+struct PendingKfAck {
+    frame_id: u16,
+    base_chunk: u8,
+    mask: u32,
+    is_wide: bool,
+    queued_at: Instant,
 }
 
 fn rms(samples: &[f32]) -> f32 {
@@ -544,6 +593,9 @@ async fn run_audio_call(
 pub struct LiveCallSnapshot {
     pub wire_kbps: f64,
     pub video_target_kbps: f64,
+    pub wire_budget_bps: u64,
+    pub requested_tier: BandwidthTier,
+    pub negotiated_tier: BandwidthTier,
     pub audio_tx: usize,
     pub audio_rx: usize,
     pub video_tx: usize,
@@ -559,6 +611,7 @@ pub struct CallOptions {
     pub mic_source: Option<String>,
     pub synthetic_audio: bool,
     pub fps: u32,
+    pub requested_tier: BandwidthTier,
     pub duration: Option<u64>,
     pub cancel: Arc<AtomicBool>,
     pub audio_muted: Arc<AtomicBool>,
@@ -580,6 +633,7 @@ pub struct VideoCallStats {
     pli_sent: usize,
     pli_received: usize,
     measured_kbps: f64,
+    negotiated_tier: BandwidthTier,
 }
 
 pub async fn run_video_call(
@@ -587,40 +641,61 @@ pub async fn run_video_call(
     opts: CallOptions,
     ui: VideoWindowHandle,
 ) -> Result<VideoCallStats, Box<dyn std::error::Error + Send + Sync>> {
-    let fps = opts.fps.clamp(1, 10);
-    let mut audio = if opts.synthetic_audio {
-        spawn_synthetic_audio()
+    let negotiated_tier = peer.negotiated_tier();
+    let profile = negotiated_tier.profile();
+    let audio_cfg = profile.audio;
+    let packet_ms = audio_cfg.packet_ms();
+    let frame_samples = audio_cfg.packet_samples();
+    let speech_audio_budget_bytes = audio_cfg.speech_audio_budget_bytes();
+    let max_datagram_payload = profile.max_datagram_payload;
+    let kf_chunk_bytes = profile.keyframe_chunk_bytes;
+    let kf_retry = Duration::from_millis(profile.keyframe_retry_ms);
+    let max_drain_per_tick = if profile.wire_budget_bps > WIRE_BUDGET_BPS {
+        24usize
     } else {
-        spawn_pulse_audio(opts.mic_source.as_deref()).await?
+        1usize
     };
-    let mut video_rx = opts
-        .video_rx
-        .unwrap_or_else(|| open_video_source(opts.camera_path.as_deref(), fps));
+    let fps = opts.fps.clamp(1, profile.max_fps);
+    let mut audio = if opts.synthetic_audio {
+        spawn_synthetic_audio_with_config(audio_cfg)
+    } else {
+        spawn_pulse_audio_with_config(opts.mic_source.as_deref(), audio_cfg).await?
+    };
+    let mut video_rx = opts.video_rx.unwrap_or_else(|| {
+        open_video_source_with_config(
+            opts.camera_path.as_deref(),
+            VideoCaptureConfig::from_tier(&profile, fps),
+        )
+    });
 
     let remote = peer.remote_addr();
-    let mut aec = EchoCanceller::new(20).map_err(|e| e.to_string())?;
-    let mut audio_enc = AudioEncoder::new(TARGET_OPUS_BITRATE, true).map_err(|e| e.to_string())?;
-    let mut audio_dec = AudioDecoder::new().map_err(|e| e.to_string())?;
-    let mut jitter = JitterBuffer::dialup_default();
-    let mut render_ref = vec![0.0f32; FRAME_SAMPLES];
-
-    let mut video_enc = Av2Encoder::new(DEFAULT_WIDTH, DEFAULT_HEIGHT, fps, DEFAULT_BITRATE_BPS, 42)
+    let mut aec = EchoCanceller::new_with_rate(audio_cfg.sample_rate, 20)
         .map_err(|e| e.to_string())?;
+    let mut audio_enc = AudioEncoder::new_with_config(audio_cfg, true).map_err(|e| e.to_string())?;
+    let mut audio_dec = AudioDecoder::new_with_config(audio_cfg).map_err(|e| e.to_string())?;
+    let mut jitter = JitterBuffer::for_packet_ms(packet_ms);
+    let mut render_ref = vec![0.0f32; frame_samples];
+
+    let mut video_enc = Av2Encoder::new_for_tier(&profile, fps).map_err(|e| e.to_string())?;
     let mut video_dec = Av2Decoder::new();
     let mut p_reasm = VideoReassembler::new();
     let mut kf_reasm = KeyframeReassembler::new();
     let mut pli_limiter = PliRateLimiter::new(Duration::from_millis(2500));
-    let mut pacer = WirePacer::dialup_default();
+    let mut pacer = WirePacer::with_burst(
+        profile.wire_budget_bps,
+        profile.pacer_burst_bytes,
+        max_datagram_payload,
+    );
     let mut bitrate_ctrl = VideoBitrateController::new(
-        DEFAULT_BITRATE_BPS,
-        MIN_VIDEO_BITRATE_BPS,
-        MAX_VIDEO_BITRATE_BPS,
-        WIRE_BUDGET_BPS,
+        profile.initial_video_bitrate_bps,
+        profile.min_video_bitrate_bps,
+        profile.max_video_bitrate_bps,
+        profile.wire_budget_bps,
     );
 
     let mut p_chunk_queue: VecDeque<VideoChunk> = VecDeque::new();
     let mut inflight_kf: Option<InFlightKeyframe> = None;
-    let mut pending_kf_ack: Option<(u16, u32, Instant)> = None;
+    let mut pending_kf_ack: Option<PendingKfAck> = None;
     let (mut chat_outbound_rx, chat_event_tx) = match opts.chat {
         Some(ch) => (Some(ch.outbound_rx), Some(ch.event_tx)),
         None => (None, None),
@@ -640,14 +715,17 @@ pub async fn run_video_call(
     let mut seq = 0u16;
     let mut frame_id = 0u16;
     let mut opus_buf = [0u8; MAX_PACKET_BYTES];
-    let mut clean_pcm = vec![0.0f32; FRAME_SAMPLES];
-    let mut decoded_pcm = vec![0.0f32; FRAME_SAMPLES];
+    let mut clean_pcm = vec![0.0f32; frame_samples];
+    let mut decoded_pcm = vec![0.0f32; frame_samples];
     let mut last_tx = Instant::now() - Duration::from_secs(2);
     let mut last_speech_audio_tx = Instant::now() - Duration::from_secs(2);
     let call_start = Instant::now();
 
-    let mut stats = VideoCallStats::default();
-    let mut playout_tick = tokio::time::interval(Duration::from_millis(120));
+    let mut stats = VideoCallStats {
+        negotiated_tier,
+        ..Default::default()
+    };
+    let mut playout_tick = tokio::time::interval(Duration::from_millis(packet_ms as u64));
     let mut arq_tick = tokio::time::interval(Duration::from_millis(20));
     let mut cancel_tick = tokio::time::interval(Duration::from_millis(100));
     let mut stats_tick = tokio::time::interval(Duration::from_millis(500));
@@ -657,7 +735,12 @@ pub async fn run_video_call(
         .map(|s| tokio::time::Instant::now() + Duration::from_secs(s));
 
     eprintln!(
-        "call connected to {remote} (Noise/UDP, fps={fps}, cam={:?}, mic={:?})",
+        "call connected to {remote} (Noise/UDP, tier={}, {}x{} @ {} fps, {}k Opus/{packet_ms}ms, cam={:?}, mic={:?})",
+        negotiated_tier.cli_name(),
+        profile.video_width,
+        profile.video_height,
+        fps,
+        audio_cfg.bitrate_bps / 1000,
         opts.camera_path,
         if opts.synthetic_audio {
             Some("synthetic")
@@ -697,6 +780,9 @@ pub async fn run_video_call(
                     *s = LiveCallSnapshot {
                         wire_kbps: kbps,
                         video_target_kbps: v_target_kbps,
+                        wire_budget_bps: profile.wire_budget_bps,
+                        requested_tier: opts.requested_tier,
+                        negotiated_tier,
                         audio_tx: stats.audio_tx_frames,
                         audio_rx: stats.audio_rx_frames,
                         video_tx: stats.video_tx_frames,
@@ -777,17 +863,23 @@ pub async fn run_video_call(
                 } else {
                     last_camera_off_tx = None;
                 }
-                if let Some((ack_id, ack_mask, queued_at)) = pending_kf_ack
-                    && queued_at.elapsed() >= Duration::from_millis(100)
+                if let Some(ack) = pending_kf_ack
+                    && ack.queued_at.elapsed() >= Duration::from_millis(100)
                 {
                     pending_kf_ack = None;
-                    if let Ok(sent) = peer
-                        .send_packet(&InnerPacket::KeyframeAck {
-                            frame_id: ack_id,
-                            received_mask: ack_mask,
-                        })
-                        .await
-                    {
+                    let ack_pkt = if ack.is_wide {
+                        InnerPacket::KeyframeAckWindow {
+                            frame_id: ack.frame_id,
+                            base_chunk: ack.base_chunk,
+                            received_mask: ack.mask,
+                        }
+                    } else {
+                        InnerPacket::KeyframeAck {
+                            frame_id: ack.frame_id,
+                            received_mask: ack.mask,
+                        }
+                    };
+                    if let Ok(sent) = peer.send_packet(&ack_pkt).await {
                         let wire_bytes = WirePacer::estimate_udp_wire_bytes(sent);
                         pacer.consume_audio(wire_bytes);
                         bitrate_ctrl.record_tx(wire_bytes, 0);
@@ -813,15 +905,21 @@ pub async fn run_video_call(
                 } else if let Some(ref mut kf) = inflight_kf {
                     if kf.is_complete() {
                         inflight_kf = None;
-                    } else if (audio_in_dtx
+                    } else if audio_in_dtx
+                        || max_drain_per_tick > 1
                         || last_speech_audio_tx.elapsed() < Duration::from_millis(60)
-                        || last_speech_audio_tx.elapsed() >= Duration::from_millis(130))
-                        && let Some(idx) = kf.next_chunk_to_send(Duration::from_millis(400))
+                        || last_speech_audio_tx.elapsed() >= Duration::from_millis(130)
                     {
-                        let est_wire = WirePacer::estimate_datagram_wire_bytes(
-                            5 + kf.chunks[idx].data.len(),
-                        );
-                        if pacer.try_consume_video(est_wire) {
+                        for _ in 0..max_drain_per_tick {
+                            let Some(idx) = kf.next_chunk_to_send(kf_retry) else {
+                                break;
+                            };
+                            let est_wire = WirePacer::estimate_datagram_wire_bytes(
+                                5 + kf.chunks[idx].data.len(),
+                            );
+                            if !pacer.try_consume_video(est_wire) {
+                                break;
+                            }
                             let pkt = InnerPacket::KeyframeChunk(kf.chunks[idx].clone());
                             if let Ok(sent) = peer.send_packet(&pkt).await {
                                 bitrate_ctrl.record_tx(
@@ -832,25 +930,40 @@ pub async fn run_video_call(
                             }
                         }
                     }
-                } else if let Some(front) = p_chunk_queue.front() {
-                    let speech_chunk_cap = MediaDatagram::remaining_video_capacity(
-                        Some(SPEECH_AUDIO_BUDGET_BYTES),
+                } else {
+                    let speech_chunk_cap = MediaDatagram::remaining_video_capacity_for(
+                        max_datagram_payload,
+                        Some(speech_audio_budget_bytes),
                         true,
                     );
-                    let send_standalone = audio_in_dtx
-                        || front.data.len() > speech_chunk_cap
-                        || p_chunk_queue.len() > 1
-                        || last_speech_audio_tx.elapsed() < Duration::from_millis(60);
-                    if send_standalone {
-                        let kf_ack = pending_kf_ack.map(|(id, mask, _)| (id, mask));
-                        let ack_bytes = if kf_ack.is_some() { 6 } else { 0 };
+                    for _ in 0..max_drain_per_tick {
+                        let Some(front) = p_chunk_queue.front() else {
+                            break;
+                        };
+                        let send_standalone = audio_in_dtx
+                            || max_drain_per_tick > 1
+                            || front.data.len() > speech_chunk_cap
+                            || p_chunk_queue.len() > 1
+                            || last_speech_audio_tx.elapsed() < Duration::from_millis(60);
+                        if !send_standalone {
+                            break;
+                        }
+                        let piggy_ack = pending_kf_ack
+                            .filter(|a| !a.is_wide)
+                            .map(|a| (a.frame_id, a.mask));
+                        let ack_bytes = if piggy_ack.is_some() { 6 } else { 0 };
                         let est_payload =
                             1 + ack_bytes + MediaDatagram::VIDEO_SUBHEADER_BYTES + front.data.len();
                         let est_wire = WirePacer::estimate_datagram_wire_bytes(est_payload);
-                        if pacer.can_send_video(est_wire)
-                            && let Some(chunk) = p_chunk_queue.pop_front()
-                        {
-                            let kf_ack = pending_kf_ack.take().map(|(id, mask, _)| (id, mask));
+                        if !pacer.can_send_video(est_wire) {
+                            break;
+                        }
+                        if let Some(chunk) = p_chunk_queue.pop_front() {
+                            let kf_ack = if piggy_ack.is_some() {
+                                pending_kf_ack.take().map(|a| (a.frame_id, a.mask))
+                            } else {
+                                None
+                            };
                             let video_payload_len = chunk.data.len();
                             let pkt = InnerPacket::Media(MediaDatagram {
                                 seq: 0,
@@ -946,7 +1059,7 @@ pub async fn run_video_call(
                             {
                                 s.remote_camera_off = true;
                             }
-                            let black = Yuv420Frame::new(DEFAULT_WIDTH, DEFAULT_HEIGHT);
+                            let black = Yuv420Frame::new(profile.video_width, profile.video_height);
                             let _ = ui.frame_tx.try_send(black);
                         }
                     }
@@ -964,29 +1077,56 @@ pub async fn run_video_call(
                             }
                         }
                     }
+                    InnerPacket::KeyframeAckWindow {
+                        frame_id: ack_id,
+                        base_chunk,
+                        received_mask,
+                    } => {
+                        if let Some(ref mut kf) = inflight_kf {
+                            kf.apply_ack_window(ack_id, base_chunk, received_mask);
+                            if kf.is_complete() {
+                                inflight_kf = None;
+                            }
+                        }
+                    }
                     InnerPacket::KeyframeChunk(chunk) => {
                         let kf_id = chunk.frame_id;
-                        let (mask, maybe_frame) = kf_reasm.push(chunk);
+                        let (base_chunk, mask, is_wide, maybe_frame) = kf_reasm.push_wide(chunk);
                         if maybe_frame.is_some() {
                             pending_kf_ack = None;
-                            if mask != 0
-                                && let Ok(sent) = peer
-                                    .send_packet(&InnerPacket::KeyframeAck {
+                            if mask != 0 {
+                                let ack_pkt = if is_wide {
+                                    InnerPacket::KeyframeAckWindow {
+                                        frame_id: kf_id,
+                                        base_chunk,
+                                        received_mask: mask,
+                                    }
+                                } else {
+                                    InnerPacket::KeyframeAck {
                                         frame_id: kf_id,
                                         received_mask: mask,
-                                    })
-                                    .await
-                            {
-                                let wire_bytes = WirePacer::estimate_udp_wire_bytes(sent);
-                                pacer.consume_audio(wire_bytes);
-                                bitrate_ctrl.record_tx(wire_bytes, 0);
+                                    }
+                                };
+                                if let Ok(sent) = peer.send_packet(&ack_pkt).await {
+                                    let wire_bytes = WirePacer::estimate_udp_wire_bytes(sent);
+                                    pacer.consume_audio(wire_bytes);
+                                    bitrate_ctrl.record_tx(wire_bytes, 0);
+                                }
                             }
                         } else if mask != 0 {
                             let queued_at = match pending_kf_ack {
-                                Some((id, _, t)) if id == kf_id => t,
+                                Some(a) if a.frame_id == kf_id && a.base_chunk == base_chunk => {
+                                    a.queued_at
+                                }
                                 _ => Instant::now(),
                             };
-                            pending_kf_ack = Some((kf_id, mask, queued_at));
+                            pending_kf_ack = Some(PendingKfAck {
+                                frame_id: kf_id,
+                                base_chunk,
+                                mask,
+                                is_wide,
+                                queued_at,
+                            });
                         }
                         if let Some(bytes) = maybe_frame
                             && let Ok(pic) = video_dec.decode(&bytes)
@@ -1028,27 +1168,46 @@ pub async fn run_video_call(
                         if let Some(chunk) = dgram.video_chunk {
                             if dgram.video_is_keyframe {
                                 let kf_id = chunk.frame_id;
-                                let (mask, maybe_frame) = kf_reasm.push(chunk);
+                                let (base_chunk, mask, is_wide, maybe_frame) =
+                                    kf_reasm.push_wide(chunk);
                                 if maybe_frame.is_some() {
                                     pending_kf_ack = None;
-                                    if mask != 0
-                                        && let Ok(sent) = peer
-                                            .send_packet(&InnerPacket::KeyframeAck {
+                                    if mask != 0 {
+                                        let ack_pkt = if is_wide {
+                                            InnerPacket::KeyframeAckWindow {
+                                                frame_id: kf_id,
+                                                base_chunk,
+                                                received_mask: mask,
+                                            }
+                                        } else {
+                                            InnerPacket::KeyframeAck {
                                                 frame_id: kf_id,
                                                 received_mask: mask,
-                                            })
-                                            .await
-                                    {
-                                        let wire_bytes = WirePacer::estimate_udp_wire_bytes(sent);
-                                        pacer.consume_audio(wire_bytes);
-                                        bitrate_ctrl.record_tx(wire_bytes, 0);
+                                            }
+                                        };
+                                        if let Ok(sent) = peer.send_packet(&ack_pkt).await {
+                                            let wire_bytes = WirePacer::estimate_udp_wire_bytes(sent);
+                                            pacer.consume_audio(wire_bytes);
+                                            bitrate_ctrl.record_tx(wire_bytes, 0);
+                                        }
                                     }
                                 } else if mask != 0 {
                                     let queued_at = match pending_kf_ack {
-                                        Some((id, _, t)) if id == kf_id => t,
+                                        Some(a)
+                                            if a.frame_id == kf_id
+                                                && a.base_chunk == base_chunk =>
+                                        {
+                                            a.queued_at
+                                        }
                                         _ => Instant::now(),
                                     };
-                                    pending_kf_ack = Some((kf_id, mask, queued_at));
+                                    pending_kf_ack = Some(PendingKfAck {
+                                        frame_id: kf_id,
+                                        base_chunk,
+                                        mask,
+                                        is_wide,
+                                        queued_at,
+                                    });
                                 }
                                 if let Some(bytes) = maybe_frame
                                     && let Ok(pic) = video_dec.decode(&bytes)
@@ -1120,14 +1279,15 @@ pub async fn run_video_call(
                 audio_in_dtx = all_dtx;
 
                 let can_piggyback = all_dtx || n <= u8::MAX as usize;
-                let ack_bytes = if pending_kf_ack.is_some() { 6 } else { 0 };
+                let can_piggy_ack = pending_kf_ack.is_some_and(|a| !a.is_wide);
+                let ack_bytes = if can_piggy_ack { 6 } else { 0 };
                 let (video_chunk, video_is_keyframe, kf_chunk_idx) = if !can_piggyback {
                     (None, false, None)
                 } else if let Some(ref mut kf) = inflight_kf {
                     if kf.is_complete() {
                         inflight_kf = None;
                         (None, false, None)
-                    } else if let Some(idx) = kf.next_chunk_to_send(Duration::from_millis(400)) {
+                    } else if let Some(idx) = kf.next_chunk_to_send(kf_retry) {
                         let audio_part = if all_dtx { 0 } else { 2 + 1 + n };
                         let est_payload = 1
                             + audio_part
@@ -1135,7 +1295,7 @@ pub async fn run_video_call(
                             + MediaDatagram::VIDEO_SUBHEADER_BYTES
                             + kf.chunks[idx].data.len();
                         let est_wire = WirePacer::estimate_datagram_wire_bytes(est_payload);
-                        if est_payload <= protocol::MAX_DATAGRAM_PAYLOAD
+                        if est_payload <= max_datagram_payload
                             && pacer.can_send_video(est_wire)
                         {
                             (Some(kf.chunks[idx].clone()), true, Some(idx))
@@ -1153,7 +1313,7 @@ pub async fn run_video_call(
                         + MediaDatagram::VIDEO_SUBHEADER_BYTES
                         + front.data.len();
                     let est_wire = WirePacer::estimate_datagram_wire_bytes(est_payload);
-                    if est_payload <= protocol::MAX_DATAGRAM_PAYLOAD {
+                    if est_payload <= max_datagram_payload {
                         if pacer.can_send_video(est_wire) {
                             (p_chunk_queue.pop_front(), false, None)
                         } else {
@@ -1167,8 +1327,8 @@ pub async fn run_video_call(
                     (None, false, None)
                 };
 
-                let kf_ack = if can_piggyback {
-                    pending_kf_ack.take().map(|(id, mask, _)| (id, mask))
+                let kf_ack = if can_piggyback && can_piggy_ack {
+                    pending_kf_ack.take().map(|a| (a.frame_id, a.mask))
                 } else {
                     None
                 };
@@ -1255,43 +1415,54 @@ pub async fn run_video_call(
                     continue;
                 }
                 if pkt.is_keyframe {
-                    inflight_kf = Some(InFlightKeyframe::new(frame_id, &pkt.data));
+                    inflight_kf = Some(InFlightKeyframe::new(frame_id, &pkt.data, kf_chunk_bytes));
                     stats.video_tx_frames += 1;
                     frame_id = frame_id.wrapping_add(1);
                 } else {
-                    let max_chunk = if audio_in_dtx {
-                        MediaDatagram::remaining_video_capacity(None, false)
+                    let max_chunk = if audio_in_dtx || max_drain_per_tick > 1 {
+                        MediaDatagram::remaining_video_capacity_for(
+                            max_datagram_payload,
+                            None,
+                            false,
+                        )
                     } else {
-                        MediaDatagram::remaining_video_capacity(Some(SPEECH_AUDIO_BUDGET_BYTES), true)
+                        MediaDatagram::remaining_video_capacity_for(
+                            max_datagram_payload,
+                            Some(speech_audio_budget_bytes),
+                            true,
+                        )
                     };
                     for chunk in chunk_p_frame(frame_id, &pkt.data, max_chunk) {
                         p_chunk_queue.push_back(chunk);
                     }
                     stats.video_tx_frames += 1;
                     frame_id = frame_id.wrapping_add(1);
-                    if audio_in_dtx
-                        && inflight_kf.is_none()
-                        && let Some(front) = p_chunk_queue.front()
-                    {
-                        let est_payload =
-                            1 + MediaDatagram::VIDEO_SUBHEADER_BYTES + front.data.len();
-                        let est_wire = WirePacer::estimate_datagram_wire_bytes(est_payload);
-                        if pacer.can_send_video(est_wire)
-                            && let Some(chunk) = p_chunk_queue.pop_front()
-                        {
-                            let video_payload_len = chunk.data.len();
-                            let pkt = InnerPacket::Media(MediaDatagram {
-                                seq: 0,
-                                audio: None,
-                                video_chunk: Some(chunk),
-                                video_is_keyframe: false,
-                                keyframe_ack: None,
-                            });
-                            if let Ok(sent) = peer.send_packet(&pkt).await {
-                                let wire_bytes = WirePacer::estimate_udp_wire_bytes(sent);
-                                let _ = pacer.try_consume_video(wire_bytes);
-                                bitrate_ctrl.record_tx(wire_bytes, video_payload_len);
-                                last_tx = Instant::now();
+                    if (audio_in_dtx || max_drain_per_tick > 1) && inflight_kf.is_none() {
+                        for _ in 0..max_drain_per_tick {
+                            let Some(front) = p_chunk_queue.front() else {
+                                break;
+                            };
+                            let est_payload =
+                                1 + MediaDatagram::VIDEO_SUBHEADER_BYTES + front.data.len();
+                            let est_wire = WirePacer::estimate_datagram_wire_bytes(est_payload);
+                            if !pacer.can_send_video(est_wire) {
+                                break;
+                            }
+                            if let Some(chunk) = p_chunk_queue.pop_front() {
+                                let video_payload_len = chunk.data.len();
+                                let pkt = InnerPacket::Media(MediaDatagram {
+                                    seq: 0,
+                                    audio: None,
+                                    video_chunk: Some(chunk),
+                                    video_is_keyframe: false,
+                                    keyframe_ack: None,
+                                });
+                                if let Ok(sent) = peer.send_packet(&pkt).await {
+                                    let wire_bytes = WirePacer::estimate_udp_wire_bytes(sent);
+                                    let _ = pacer.try_consume_video(wire_bytes);
+                                    bitrate_ctrl.record_tx(wire_bytes, video_payload_len);
+                                    last_tx = Instant::now();
+                                }
                             }
                         }
                     }
@@ -1557,29 +1728,49 @@ fn main() {
             connect,
             video_device,
             fps,
+            tier,
             synthetic,
             headless,
             duration,
         } => {
+            let requested_tier = BandwidthTier::from_cli_name(&tier).unwrap_or_else(|| {
+                panic!(
+                    "invalid --tier '{tier}' (expected one of: 14k, v90, 128k, 512k, 2m, 8m, 50m)"
+                )
+            });
             let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
             rt.block_on(async move {
                 let peer = if let Some(addr) = listen {
                     let (listener, local) = PeerListener::bind(addr).await.expect("bind failed");
-                    eprintln!("Listening on {local}...");
-                    listener.accept().await.expect("accept failed")
+                    eprintln!("Listening on {local} (requested tier: {})...", requested_tier.label());
+                    listener
+                        .accept_with_tier(requested_tier)
+                        .await
+                        .expect("accept failed")
                 } else {
                     let addr = connect.expect("connect addr required");
-                    eprintln!("Connecting to {addr}...");
-                    PeerConnection::connect(addr).await.expect("connect failed")
+                    eprintln!("Connecting to {addr} (requested tier: {})...", requested_tier.label());
+                    PeerConnection::connect_with_tier(addr, requested_tier)
+                        .await
+                        .expect("connect failed")
                 };
+                let neg_profile = peer.negotiated_tier().profile();
                 let ui = if headless {
                     spawn_headless_sink()
                 } else {
+                    let scale = if neg_profile.video_width <= 160 {
+                        4
+                    } else if neg_profile.video_width <= 320 {
+                        2
+                    } else {
+                        1
+                    };
+                    let title = format!("dialupcomm ({})", peer.negotiated_tier().label());
                     spawn_video_window(
-                        "dialupcomm (AV2 + Opus @ V.90 27 kbps)",
-                        DEFAULT_WIDTH,
-                        DEFAULT_HEIGHT,
-                        4,
+                        &title,
+                        neg_profile.video_width,
+                        neg_profile.video_height,
+                        scale,
                     )
                     .expect("failed to open video window")
                 };
@@ -1589,6 +1780,7 @@ fn main() {
                     mic_source: None,
                     synthetic_audio: synthetic,
                     fps,
+                    requested_tier,
                     duration,
                     cancel: Arc::new(AtomicBool::new(false)),
                     audio_muted: Arc::new(AtomicBool::new(false)),
@@ -1599,7 +1791,8 @@ fn main() {
                 };
                 let stats = run_video_call(peer, opts, ui).await.expect("call failed");
                 eprintln!(
-                    "Call ended: wire={:.2} kbps | audio tx={} rx={} play={} | video tx={} I={} P={} disp={} | pli tx={} rx={}",
+                    "Call ended: tier={} | wire={:.2} kbps | audio tx={} rx={} play={} | video tx={} I={} P={} disp={} | pli tx={} rx={}",
+                    stats.negotiated_tier.cli_name(),
                     stats.measured_kbps,
                     stats.audio_tx_frames,
                     stats.audio_rx_frames,
@@ -1827,7 +2020,7 @@ mod tests {
                             continue;
                         }
                         if pkt.is_keyframe {
-                            inflight_kf = Some(InFlightKeyframe::new(frame_id, &pkt.data));
+                            inflight_kf = Some(InFlightKeyframe::new(frame_id, &pkt.data, 300));
                             frame_id = frame_id.wrapping_add(1);
                         } else {
                             let max_chunk = MediaDatagram::remaining_video_capacity(Some(62), false).min(300);
@@ -1929,6 +2122,7 @@ mod tests {
                 mic_source: None,
                 synthetic_audio: true,
                 fps: 5,
+                requested_tier: BandwidthTier::V90Dialup,
                 duration: Some(4),
                 cancel: Arc::new(AtomicBool::new(false)),
                 audio_muted: Arc::new(AtomicBool::new(false)),
@@ -1949,6 +2143,7 @@ mod tests {
                 mic_source: None,
                 synthetic_audio: true,
                 fps: 5,
+                requested_tier: BandwidthTier::V90Dialup,
                 duration: Some(4),
                 cancel: Arc::new(AtomicBool::new(false)),
                 audio_muted: Arc::new(AtomicBool::new(false)),
@@ -2004,6 +2199,7 @@ mod tests {
                 mic_source: None,
                 synthetic_audio: true,
                 fps: 5,
+                requested_tier: BandwidthTier::V90Dialup,
                 duration: Some(3),
                 cancel: Arc::new(AtomicBool::new(false)),
                 audio_muted: Arc::new(AtomicBool::new(false)),
@@ -2024,6 +2220,7 @@ mod tests {
                 mic_source: None,
                 synthetic_audio: true,
                 fps: 5,
+                requested_tier: BandwidthTier::V90Dialup,
                 duration: Some(3),
                 cancel: Arc::new(AtomicBool::new(false)),
                 audio_muted: Arc::new(AtomicBool::new(true)),
@@ -2098,6 +2295,7 @@ mod tests {
                 mic_source: None,
                 synthetic_audio: true,
                 fps: 5,
+                requested_tier: BandwidthTier::V90Dialup,
                 duration: Some(3),
                 cancel: Arc::new(AtomicBool::new(false)),
                 audio_muted: Arc::new(AtomicBool::new(false)),
@@ -2121,6 +2319,7 @@ mod tests {
                 mic_source: None,
                 synthetic_audio: true,
                 fps: 5,
+                requested_tier: BandwidthTier::V90Dialup,
                 duration: Some(3),
                 cancel: Arc::new(AtomicBool::new(false)),
                 audio_muted: Arc::new(AtomicBool::new(false)),
@@ -2161,6 +2360,149 @@ mod tests {
         assert!(
             s.measured_kbps <= 28.0 && c.measured_kbps <= 28.0,
             "wire rate exceeded 28.0 kbps: s={:.2} c={:.2}",
+            s.measured_kbps,
+            c.measured_kbps
+        );
+    }
+
+    #[tokio::test]
+    async fn tier_negotiation_uses_lowest_tier_in_video_call() {
+        let (listener, addr) = PeerListener::bind("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+
+        let server = async move {
+            let peer = listener
+                .accept_with_tier(BandwidthTier::Broadband2m)
+                .await
+                .expect("server accept");
+            let opts = CallOptions {
+                camera_path: None,
+                video_rx: None,
+                mic_source: None,
+                synthetic_audio: true,
+                fps: 24,
+                requested_tier: BandwidthTier::Broadband2m,
+                duration: Some(3),
+                cancel: Arc::new(AtomicBool::new(false)),
+                audio_muted: Arc::new(AtomicBool::new(false)),
+                video_enabled: Arc::new(AtomicBool::new(true)),
+                live_stats: None,
+                local_preview: None,
+                chat: None,
+            };
+            run_video_call(peer, opts, spawn_headless_sink())
+                .await
+                .expect("server video call")
+        };
+        let client = async move {
+            let peer = PeerConnection::connect_with_tier(addr, BandwidthTier::V90Dialup)
+                .await
+                .expect("client connect");
+            let opts = CallOptions {
+                camera_path: None,
+                video_rx: None,
+                mic_source: None,
+                synthetic_audio: true,
+                fps: 6,
+                requested_tier: BandwidthTier::V90Dialup,
+                duration: Some(3),
+                cancel: Arc::new(AtomicBool::new(false)),
+                audio_muted: Arc::new(AtomicBool::new(false)),
+                video_enabled: Arc::new(AtomicBool::new(true)),
+                live_stats: None,
+                local_preview: None,
+                chat: None,
+            };
+            run_video_call(peer, opts, spawn_headless_sink())
+                .await
+                .expect("client video call")
+        };
+
+        let (s, c) = tokio::join!(server, client);
+        assert_eq!(s.negotiated_tier, BandwidthTier::V90Dialup);
+        assert_eq!(c.negotiated_tier, BandwidthTier::V90Dialup);
+        assert!(s.video_rx_keyframes >= 1 && c.video_rx_keyframes >= 1);
+        assert!(
+            s.measured_kbps <= 28.0 && c.measured_kbps <= 28.0,
+            "negotiated V.90 wire rate exceeded 28.0 kbps: s={:.2} c={:.2}",
+            s.measured_kbps,
+            c.measured_kbps
+        );
+    }
+
+    #[tokio::test]
+    async fn higher_tier_video_call_loopback() {
+        let (listener, addr) = PeerListener::bind("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+
+        let server = async move {
+            let peer = listener
+                .accept_with_tier(BandwidthTier::Isdn128k)
+                .await
+                .expect("server accept");
+            let opts = CallOptions {
+                camera_path: None,
+                video_rx: None,
+                mic_source: None,
+                synthetic_audio: true,
+                fps: 10,
+                requested_tier: BandwidthTier::Isdn128k,
+                duration: Some(3),
+                cancel: Arc::new(AtomicBool::new(false)),
+                audio_muted: Arc::new(AtomicBool::new(false)),
+                video_enabled: Arc::new(AtomicBool::new(true)),
+                live_stats: None,
+                local_preview: None,
+                chat: None,
+            };
+            run_video_call(peer, opts, spawn_headless_sink())
+                .await
+                .expect("server video call")
+        };
+        let client = async move {
+            let peer = PeerConnection::connect_with_tier(addr, BandwidthTier::Isdn128k)
+                .await
+                .expect("client connect");
+            let opts = CallOptions {
+                camera_path: None,
+                video_rx: None,
+                mic_source: None,
+                synthetic_audio: true,
+                fps: 10,
+                requested_tier: BandwidthTier::Isdn128k,
+                duration: Some(3),
+                cancel: Arc::new(AtomicBool::new(false)),
+                audio_muted: Arc::new(AtomicBool::new(false)),
+                video_enabled: Arc::new(AtomicBool::new(true)),
+                live_stats: None,
+                local_preview: None,
+                chat: None,
+            };
+            run_video_call(peer, opts, spawn_headless_sink())
+                .await
+                .expect("client video call")
+        };
+
+        let (s, c) = tokio::join!(server, client);
+        assert_eq!(s.negotiated_tier, BandwidthTier::Isdn128k);
+        assert_eq!(c.negotiated_tier, BandwidthTier::Isdn128k);
+        assert!(
+            s.video_rx_keyframes >= 1 && c.video_rx_keyframes >= 1,
+            "expected >=1 keyframe each on 128k, got s={} c={}",
+            s.video_rx_keyframes,
+            c.video_rx_keyframes
+        );
+        assert!(
+            s.displayed_frames >= 5 && c.displayed_frames >= 5,
+            "expected >=5 displayed frames each on 128k, got s={} c={}",
+            s.displayed_frames,
+            c.displayed_frames
+        );
+        assert!(
+            s.measured_kbps <= 135.0 && c.measured_kbps <= 135.0,
+            "128k wire rate exceeded 135.0 kbps: s={:.2} c={:.2}",
             s.measured_kbps,
             c.measured_kbps
         );

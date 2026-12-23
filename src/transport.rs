@@ -7,6 +7,7 @@ use snow::StatelessTransportState;
 use tokio::net::UdpSocket;
 
 use crate::protocol::{ControlMsg, InnerPacket};
+use crate::tier::BandwidthTier;
 
 type BoxErr = Box<dyn std::error::Error + Send + Sync>;
 
@@ -18,20 +19,56 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const HANDSHAKE_RETRY: Duration = Duration::from_millis(250);
 const MAX_UDP_PACKET: usize = 1500;
 
-/// Sliding 64-packet anti-replay window for Noise stateless UDP transport.
+/// Sliding 256-packet anti-replay window for Noise stateless UDP transport.
 struct ReplayWindow {
     initialized: bool,
     max_nonce: u32,
-    bitmap: u64,
+    bitmap: [u64; 4],
 }
 
 impl ReplayWindow {
+    const WINDOW_SIZE: u32 = 256;
+
     fn new() -> Self {
         Self {
             initialized: false,
             max_nonce: 0,
-            bitmap: 0,
+            bitmap: [0; 4],
         }
+    }
+
+    #[inline]
+    fn bit_is_set(&self, diff: u32) -> bool {
+        let word = (diff / 64) as usize;
+        let bit = diff % 64;
+        (self.bitmap[word] & (1u64 << bit)) != 0
+    }
+
+    #[inline]
+    fn set_bit(&mut self, diff: u32) {
+        let word = (diff / 64) as usize;
+        let bit = diff % 64;
+        self.bitmap[word] |= 1u64 << bit;
+    }
+
+    fn shift_left(&mut self, shift: u32) {
+        if shift >= Self::WINDOW_SIZE {
+            self.bitmap = [0; 4];
+            return;
+        }
+        let word_shift = (shift / 64) as usize;
+        let bit_shift = shift % 64;
+        let mut next = [0u64; 4];
+        for i in (0..4).rev() {
+            if i >= word_shift {
+                let mut val = self.bitmap[i - word_shift] << bit_shift;
+                if bit_shift > 0 && i > word_shift {
+                    val |= self.bitmap[i - word_shift - 1] >> (64 - bit_shift);
+                }
+                next[i] = val;
+            }
+        }
+        self.bitmap = next;
     }
 
     /// Reconstructs the full 32-bit nonce closest to `max_nonce` from its low 16 bits.
@@ -64,38 +101,31 @@ impl ReplayWindow {
             return true;
         }
         let diff = self.max_nonce - nonce;
-        if diff >= 64 {
+        if diff >= Self::WINDOW_SIZE {
             return false;
         }
-        self.bitmap & (1u64 << diff) == 0
+        !self.bit_is_set(diff)
     }
 
     fn check_and_mark(&mut self, nonce: u32) -> bool {
         if !self.initialized {
             self.initialized = true;
             self.max_nonce = nonce;
-            self.bitmap = 1;
+            self.bitmap = [1, 0, 0, 0];
             return true;
         }
         if nonce > self.max_nonce {
             let shift = nonce - self.max_nonce;
-            if shift >= 64 {
-                self.bitmap = 1;
-            } else {
-                self.bitmap = (self.bitmap << shift) | 1;
-            }
+            self.shift_left(shift);
+            self.bitmap[0] |= 1;
             self.max_nonce = nonce;
             true
         } else {
             let diff = self.max_nonce - nonce;
-            if diff >= 64 {
+            if diff >= Self::WINDOW_SIZE || self.bit_is_set(diff) {
                 return false;
             }
-            let mask = 1u64 << diff;
-            if self.bitmap & mask != 0 {
-                return false;
-            }
-            self.bitmap |= mask;
+            self.set_bit(diff);
             true
         }
     }
@@ -140,6 +170,13 @@ impl PeerListener {
     }
 
     pub async fn accept(self) -> Result<PeerConnection, BoxErr> {
+        self.accept_with_tier(BandwidthTier::V90Dialup).await
+    }
+
+    pub async fn accept_with_tier(
+        self,
+        local_tier: BandwidthTier,
+    ) -> Result<PeerConnection, BoxErr> {
         let params: snow::params::NoiseParams = NOISE_PATTERN.parse()?;
         let builder = snow::Builder::new(params);
         let keypair = builder.generate_keypair()?;
@@ -160,8 +197,8 @@ impl PeerListener {
         };
         hs.read_message(&rx_buf[2..msg1_len], &mut scratch)?;
 
-        // 2. Send server's Noise step 2 (`<- e, ee, s, es`) and retransmit until step 3 arrives.
-        let n2 = hs.write_message(&[], &mut hs_out)?;
+        // 2. Send server's Noise step 2 (`<- e, ee, s, es`) carrying our requested tier ID.
+        let n2 = hs.write_message(&[local_tier.id()], &mut hs_out)?;
         let mut pkt2 = Vec::with_capacity(2 + n2);
         pkt2.push(PKT_HANDSHAKE);
         pkt2.push(2);
@@ -194,7 +231,13 @@ impl PeerListener {
             }
         };
 
-        hs.read_message(&rx_buf[2..msg3_len], &mut scratch)?;
+        let s3_len = hs.read_message(&rx_buf[2..msg3_len], &mut scratch)?;
+        let remote_tier = scratch
+            .get(..s3_len)
+            .and_then(|s| s.first().copied())
+            .and_then(BandwidthTier::from_id)
+            .unwrap_or(BandwidthTier::V90Dialup);
+        let negotiated_tier = local_tier.min(remote_tier);
         let transport = hs.into_stateless_transport_mode()?;
 
         let peer = PeerConnection {
@@ -203,6 +246,7 @@ impl PeerListener {
             noise: Arc::new(transport),
             tx_nonce: AtomicU32::new(0),
             replay: Mutex::new(ReplayWindow::new()),
+            negotiated_tier,
         };
 
         let _ = peer.send_packet(&InnerPacket::Control(ControlMsg::Hello)).await;
@@ -218,10 +262,18 @@ pub struct PeerConnection {
     noise: Arc<StatelessTransportState>,
     tx_nonce: AtomicU32,
     replay: Mutex<ReplayWindow>,
+    negotiated_tier: BandwidthTier,
 }
 
 impl PeerConnection {
     pub async fn connect(remote_addr: SocketAddr) -> Result<Self, BoxErr> {
+        Self::connect_with_tier(remote_addr, BandwidthTier::V90Dialup).await
+    }
+
+    pub async fn connect_with_tier(
+        remote_addr: SocketAddr,
+        local_tier: BandwidthTier,
+    ) -> Result<Self, BoxErr> {
         let bind_addr: SocketAddr = if remote_addr.is_ipv4() {
             "0.0.0.0:0".parse()?
         } else {
@@ -268,10 +320,16 @@ impl PeerConnection {
             }
         };
 
-        hs.read_message(&rx_buf[2..msg2_len], &mut scratch)?;
+        let s2_len = hs.read_message(&rx_buf[2..msg2_len], &mut scratch)?;
+        let remote_tier = scratch
+            .get(..s2_len)
+            .and_then(|s| s.first().copied())
+            .and_then(BandwidthTier::from_id)
+            .unwrap_or(BandwidthTier::V90Dialup);
+        let negotiated_tier = local_tier.min(remote_tier);
 
-        // 2. Send client's Noise step 3 (`-> s, se`).
-        let n3 = hs.write_message(&[], &mut hs_out)?;
+        // 2. Send client's Noise step 3 (`-> s, se`) carrying our requested tier ID.
+        let n3 = hs.write_message(&[local_tier.id()], &mut hs_out)?;
         let mut pkt3 = Vec::with_capacity(2 + n3);
         pkt3.push(PKT_HANDSHAKE);
         pkt3.push(3);
@@ -285,6 +343,7 @@ impl PeerConnection {
             noise: Arc::new(transport),
             tx_nonce: AtomicU32::new(0),
             replay: Mutex::new(ReplayWindow::new()),
+            negotiated_tier,
         };
 
         // Wait for server's encrypted Hello (re-sending step 3 if needed).
@@ -318,6 +377,10 @@ impl PeerConnection {
 
     pub fn remote_addr(&self) -> SocketAddr {
         self.remote_addr
+    }
+
+    pub fn negotiated_tier(&self) -> BandwidthTier {
+        self.negotiated_tier
     }
 
     /// Encrypts and sends one `InnerPacket`. Returns UDP payload length (header + ciphertext + tag).
@@ -389,6 +452,7 @@ mod tests {
         assert!(rw.check_and_mark(1));
         assert!(!rw.check_and_mark(1));
         assert!(rw.check_and_mark(100));
+        assert!(rw.check_and_mark(30)); // inside 256-packet window
         assert!(!rw.check_and_mark(30));
         assert!(rw.check_and_mark(99));
     }
@@ -406,5 +470,42 @@ mod tests {
         assert!(rw.is_fresh(reordered));
         assert!(rw.check_and_mark(reordered));
         assert!(!rw.is_fresh(reordered));
+    }
+
+    #[test]
+    fn replay_window_handles_256_packet_window() {
+        let mut rw = ReplayWindow::new();
+        assert!(rw.check_and_mark(0));
+        assert!(rw.check_and_mark(300));
+        // 255 packets behind max (nonce 45) is still inside the 256-packet window.
+        assert!(rw.is_fresh(45));
+        assert!(rw.check_and_mark(45));
+        assert!(!rw.is_fresh(45));
+        // 256 packets behind max (nonce 44) is rejected.
+        assert!(!rw.is_fresh(44));
+        assert!(!rw.check_and_mark(44));
+    }
+
+    #[tokio::test]
+    async fn noise_handshake_negotiates_lowest_tier() {
+        let (l1, addr1) = PeerListener::bind("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let (s1, c1) = tokio::join!(
+            l1.accept_with_tier(BandwidthTier::Lan50m),
+            PeerConnection::connect_with_tier(addr1, BandwidthTier::V90Dialup),
+        );
+        assert_eq!(s1.unwrap().negotiated_tier(), BandwidthTier::V90Dialup);
+        assert_eq!(c1.unwrap().negotiated_tier(), BandwidthTier::V90Dialup);
+
+        let (l2, addr2) = PeerListener::bind("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let (s2, c2) = tokio::join!(
+            l2.accept_with_tier(BandwidthTier::Dsl512k),
+            PeerConnection::connect_with_tier(addr2, BandwidthTier::Broadband2m),
+        );
+        assert_eq!(s2.unwrap().negotiated_tier(), BandwidthTier::Dsl512k);
+        assert_eq!(c2.unwrap().negotiated_tier(), BandwidthTier::Dsl512k);
     }
 }

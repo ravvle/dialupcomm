@@ -8,8 +8,8 @@ pub const IP_UDP_OVERHEAD_BYTES: usize = 28;
 pub const ESTIMATED_OVERHEAD_BYTES: usize = IP_UDP_OVERHEAD_BYTES + 3 + 16;
 /// Hard outbound wire-rate ceiling (bps) safely inside a 33.6 kbps V.90 upload channel.
 pub const WIRE_BUDGET_BPS: u64 = 27_000;
-/// Maximum number of chunks in a single ARQ-protected keyframe (32 * ~340 B ≈ 10.8 KB).
-pub const MAX_KEYFRAME_CHUNKS: usize = 32;
+/// Maximum number of chunks in a single ARQ-protected keyframe (fits in `u8` chunk index).
+pub const MAX_KEYFRAME_CHUNKS: usize = 255;
 /// Maximum UTF-8 byte length of a single-datagram chat message (≤ 405 B plaintext).
 pub const MAX_CHAT_TEXT_BYTES: usize = 400;
 
@@ -19,9 +19,10 @@ const KIND_MEDIA: u8 = 0x00;
 const KIND_KEYFRAME_CHUNK: u8 = 0x01;
 const KIND_KEYFRAME_ACK: u8 = 0x02;
 const KIND_CONTROL: u8 = 0x03;
-// Distinct headers sharing the `KIND_CONTROL` low bits for encrypted chat.
+// Distinct headers sharing the `KIND_CONTROL` low bits for encrypted chat & wide KF ACKs.
 const KIND_CHAT_MSG: u8 = 0x04 | KIND_CONTROL;
 const KIND_CHAT_ACK: u8 = 0x08 | KIND_CONTROL;
+const KIND_KEYFRAME_ACK_EXT: u8 = 0x0C | KIND_CONTROL;
 
 // Upper bits on `KIND_MEDIA` packets carry compact flags (no separate tag byte).
 const FLAG_HAS_AUDIO: u8 = 0x04;
@@ -80,11 +81,19 @@ impl MediaDatagram {
     }
 
     pub fn remaining_video_capacity(audio_len: Option<usize>, has_ack: bool) -> usize {
+        Self::remaining_video_capacity_for(MAX_DATAGRAM_PAYLOAD, audio_len, has_ack)
+    }
+
+    pub fn remaining_video_capacity_for(
+        max_payload: usize,
+        audio_len: Option<usize>,
+        has_ack: bool,
+    ) -> usize {
         let used = 1
             + audio_len.map(|n| 2 + 1 + n).unwrap_or(0)
             + if has_ack { 6 } else { 0 }
             + Self::VIDEO_SUBHEADER_BYTES;
-        MAX_DATAGRAM_PAYLOAD.saturating_sub(used)
+        max_payload.saturating_sub(used)
     }
 
     pub fn encode_into(&self, buf: &mut BytesMut) {
@@ -261,7 +270,17 @@ impl ControlMsg {
 pub enum InnerPacket {
     Media(MediaDatagram),
     KeyframeChunk(VideoChunk),
-    KeyframeAck { frame_id: u16, received_mask: u32 },
+    KeyframeAck {
+        frame_id: u16,
+        received_mask: u32,
+    },
+    /// Extended ACK window for keyframes with > 32 chunks.
+    /// `base_chunk == 255 && received_mask == u32::MAX` signals complete keyframe reception.
+    KeyframeAckWindow {
+        frame_id: u16,
+        base_chunk: u8,
+        received_mask: u32,
+    },
     Control(ControlMsg),
     ChatMessage { msg_id: u32, text: String },
     ChatAck { msg_id: u32 },
@@ -287,6 +306,16 @@ impl InnerPacket {
             } => {
                 buf.put_u8(KIND_KEYFRAME_ACK);
                 buf.put_u16(*frame_id);
+                buf.put_u32(*received_mask);
+            }
+            InnerPacket::KeyframeAckWindow {
+                frame_id,
+                base_chunk,
+                received_mask,
+            } => {
+                buf.put_u8(KIND_KEYFRAME_ACK_EXT);
+                buf.put_u16(*frame_id);
+                buf.put_u8(*base_chunk);
                 buf.put_u32(*received_mask);
             }
             InnerPacket::Control(msg) => {
@@ -374,6 +403,19 @@ impl InnerPacket {
                     let msg_id = buf.get_u32();
                     Ok(InnerPacket::ChatAck { msg_id })
                 }
+                KIND_KEYFRAME_ACK_EXT => {
+                    if buf.len() != 7 {
+                        return Err("invalid extended keyframe ack length".into());
+                    }
+                    let frame_id = buf.get_u16();
+                    let base_chunk = buf.get_u8();
+                    let received_mask = buf.get_u32();
+                    Ok(InnerPacket::KeyframeAckWindow {
+                        frame_id,
+                        base_chunk,
+                        received_mask,
+                    })
+                }
                 other => Err(format!("unknown control/chat header: 0x{other:02x}")),
             },
             other => Err(format!("unknown inner packet kind: 0x{other:02x}")),
@@ -401,11 +443,12 @@ pub fn chunk_p_frame(frame_id: u16, payload: &[u8], max_chunk_bytes: usize) -> V
         .collect()
 }
 
-/// Accumulates ARQ-protected keyframe chunks and produces a 32-bit ACK mask.
+/// Accumulates ARQ-protected keyframe chunks (up to 255) and produces either a 32-bit
+/// ACK mask (for `chunk_total <= 32`) or a sliding 32-bit ACK window (for `chunk_total > 32`).
 pub struct KeyframeReassembler {
     frame_id: Option<u16>,
     total: u8,
-    received_mask: u32,
+    received: [u64; 4],
     chunks: Vec<Option<Vec<u8>>>,
     last_completed_id: Option<u16>,
 }
@@ -415,50 +458,99 @@ impl KeyframeReassembler {
         Self {
             frame_id: None,
             total: 0,
-            received_mask: 0,
+            received: [0; 4],
             chunks: Vec::new(),
             last_completed_id: None,
         }
     }
 
-    /// Returns `(received_mask_for_ack, Option<complete_keyframe_bytes>)`.
+    #[inline]
+    fn get_bit(&self, idx: u8) -> bool {
+        let word = (idx / 64) as usize;
+        let bit = idx % 64;
+        (self.received[word] & (1u64 << bit)) != 0
+    }
+
+    #[inline]
+    fn set_bit(&mut self, idx: u8) {
+        let word = (idx / 64) as usize;
+        let bit = idx % 64;
+        self.received[word] |= 1u64 << bit;
+    }
+
+    fn is_complete(&self) -> bool {
+        for i in 0..self.total {
+            if !self.get_bit(i) {
+                return false;
+            }
+        }
+        self.total > 0
+    }
+
+    fn ack_window_at(&self, base_chunk: u8) -> u32 {
+        let mut mask = 0u32;
+        for b in 0..32u8 {
+            let idx = base_chunk.saturating_add(b);
+            if idx >= self.total {
+                break;
+            }
+            if base_chunk as usize + b as usize >= self.total as usize {
+                break;
+            }
+            if self.get_bit(idx) {
+                mask |= 1u32 << b;
+            }
+        }
+        mask
+    }
+
+    /// Returns `(received_mask_for_ack, Option<complete_keyframe_bytes>)` for <= 32 chunks.
+    #[cfg(test)]
     pub fn push(&mut self, chunk: VideoChunk) -> (u32, Option<Vec<u8>>) {
+        let (_, mask, _, frame) = self.push_wide(chunk);
+        (mask, frame)
+    }
+
+    /// Returns `(base_chunk, window_mask, is_wide, Option<complete_keyframe_bytes>)`.
+    /// When `is_wide` is true and the keyframe is complete, returns `(255, u32::MAX, true, Some(bytes))`.
+    pub fn push_wide(&mut self, chunk: VideoChunk) -> (u8, u32, bool, Option<Vec<u8>>) {
+        let is_wide = chunk.chunk_total > 32;
         if chunk.chunk_total == 0
             || chunk.chunk_idx >= chunk.chunk_total
             || chunk.chunk_total as usize > MAX_KEYFRAME_CHUNKS
         {
-            return (0, None);
+            return (0, 0, is_wide, None);
         }
 
-        // Duplicate chunk of an already-completed keyframe: re-ACK all bits so sender stops retrying.
+        // Duplicate chunk of an already-completed keyframe: re-ACK full completion.
         if self.last_completed_id == Some(chunk.frame_id) {
-            let full_mask = full_chunk_mask(chunk.chunk_total);
-            return (full_mask, None);
+            return if is_wide {
+                (255, u32::MAX, true, None)
+            } else {
+                (0, full_chunk_mask(chunk.chunk_total), false, None)
+            };
         }
 
         // Ignore older keyframes than the last completed one.
         if let Some(last) = self.last_completed_id
             && (chunk.frame_id.wrapping_sub(last) as i16) < 0
         {
-            return (0, None);
+            return (0, 0, is_wide, None);
         }
 
         if self.frame_id != Some(chunk.frame_id) || self.total != chunk.chunk_total {
             self.frame_id = Some(chunk.frame_id);
             self.total = chunk.chunk_total;
-            self.received_mask = 0;
+            self.received = [0; 4];
             self.chunks = vec![None; chunk.chunk_total as usize];
         }
 
-        let bit = 1u32 << chunk.chunk_idx;
-        if self.received_mask & bit == 0 {
-            self.received_mask |= bit;
+        if !self.get_bit(chunk.chunk_idx) {
+            self.set_bit(chunk.chunk_idx);
             self.chunks[chunk.chunk_idx as usize] = Some(chunk.data);
         }
 
-        let mask = self.received_mask;
-        let full = full_chunk_mask(self.total);
-        if mask == full {
+        if self.is_complete() {
             let total_len: usize = self
                 .chunks
                 .iter()
@@ -468,13 +560,21 @@ impl KeyframeReassembler {
             for part in self.chunks.drain(..).flatten() {
                 out.extend_from_slice(&part);
             }
+            let total = self.total;
             self.last_completed_id = Some(chunk.frame_id);
             self.frame_id = None;
             self.total = 0;
-            self.received_mask = 0;
-            (mask, Some(out))
+            self.received = [0; 4];
+            if is_wide {
+                (255, u32::MAX, true, Some(out))
+            } else {
+                (0, full_chunk_mask(total), false, Some(out))
+            }
+        } else if is_wide {
+            let base = (chunk.chunk_idx / 32) * 32;
+            (base, self.ack_window_at(base), true, None)
         } else {
-            (mask, None)
+            (0, self.received[0] as u32, false, None)
         }
     }
 }
@@ -831,5 +931,56 @@ mod tests {
 
         // Unknown control/chat header sharing KIND_CONTROL low bits
         assert!(InnerPacket::decode(&[0x0f, 0x00]).is_err());
+    }
+
+    #[test]
+    fn keyframe_ack_window_roundtrip_and_wide_reassembly() {
+        let pkt = InnerPacket::KeyframeAckWindow {
+            frame_id: 1234,
+            base_chunk: 32,
+            received_mask: 0b1010_0101,
+        };
+        let enc = pkt.encode();
+        assert_eq!(enc.len(), 8);
+        assert_eq!(InnerPacket::decode(&enc).expect("decode ack window"), pkt);
+
+        let complete_pkt = InnerPacket::KeyframeAckWindow {
+            frame_id: 1234,
+            base_chunk: 255,
+            received_mask: u32::MAX,
+        };
+        assert_eq!(
+            InnerPacket::decode(&complete_pkt.encode()).expect("decode complete ack window"),
+            complete_pkt
+        );
+
+        let mut kr = KeyframeReassembler::new();
+        let payload: Vec<u8> = (0..4000).map(|i| (i % 251) as u8).collect();
+        let chunks = chunk_p_frame(99, &payload, 100);
+        assert_eq!(chunks.len(), 40);
+
+        // Push in reverse order to test out-of-order across the 32-chunk boundary.
+        let mut assembled = None;
+        for (i, chunk) in chunks.iter().rev().enumerate() {
+            let (base, mask, is_wide, frame) = kr.push_wide(chunk.clone());
+            assert!(is_wide);
+            if i == chunks.len() - 1 {
+                assert_eq!(base, 255);
+                assert_eq!(mask, u32::MAX);
+                assembled = frame;
+            } else {
+                assert!(frame.is_none());
+                assert!(base == 0 || base == 32);
+                assert_ne!(mask, 0);
+            }
+        }
+        assert_eq!(assembled, Some(payload));
+
+        // Duplicate chunk after completion re-ACKs full completion.
+        let (base, mask, is_wide, frame) = kr.push_wide(chunks[5].clone());
+        assert!(is_wide);
+        assert_eq!(base, 255);
+        assert_eq!(mask, u32::MAX);
+        assert!(frame.is_none());
     }
 }
