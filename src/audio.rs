@@ -497,7 +497,7 @@ pub async fn spawn_pulse_audio(
     const BYTES_PER_MS: u32 = (SAMPLE_RATE * 4) / 1000;
 
     // Capture stream -> accumulate raw f32 LE bytes into 1920-sample (120 ms) frames.
-    let (capture_tx, capture_rx) = mpsc::channel::<Vec<f32>>(2);
+    let (capture_tx, capture_rx) = mpsc::channel::<Vec<f32>>(8);
     let mut cap_accum: Vec<f32> = Vec::with_capacity(FRAME_SAMPLES * 2);
     let mut leftover_bytes: Vec<u8> = Vec::with_capacity(4);
     let record_cb = move |bytes: &[u8]| {
@@ -534,10 +534,10 @@ pub async fn spawn_pulse_audio(
     let record_stream = client.create_record_stream(rec_params, record_cb).await?;
 
     // Playback stream <- drain 1920-sample (120 ms) frames into raw f32 LE bytes.
-    let (playback_tx, mut playback_rx) = mpsc::channel::<Vec<f32>>(2);
+    let (playback_tx, mut playback_rx) = mpsc::channel::<Vec<f32>>(8);
     let playback_count = Arc::new(AtomicUsize::new(0));
     let playback_count_cb = Arc::clone(&playback_count);
-    let play_queue = Arc::new(Mutex::new(VecDeque::<f32>::with_capacity(FRAME_SAMPLES * 3)));
+    let play_queue = Arc::new(Mutex::new(VecDeque::<f32>::with_capacity(FRAME_SAMPLES * 4)));
     let play_queue_drain = Arc::clone(&play_queue);
 
     tokio::spawn(async move {
@@ -545,18 +545,31 @@ pub async fn spawn_pulse_audio(
             playback_count_cb.fetch_add(1, Ordering::Relaxed);
             if let Ok(mut q) = play_queue_drain.lock() {
                 q.extend(frame);
-                while q.len() > FRAME_SAMPLES * 2 {
+                while q.len() > FRAME_SAMPLES * 4 {
                     q.pop_front();
                 }
             }
         }
     });
 
+    let mut last_sample = 0.0f32;
     let playback_cb = move |out: &mut [u8]| -> usize {
         let samples_needed = out.len() / 4;
         let mut q = play_queue.lock().unwrap_or_else(|e| e.into_inner());
         for i in 0..samples_needed {
-            let s = q.pop_front().unwrap_or(0.0);
+            let s = match q.pop_front() {
+                Some(v) => v,
+                None => {
+                    // Gently fade out on brief underruns to avoid audible clicks.
+                    last_sample *= 0.90;
+                    if last_sample.abs() < 1e-5 {
+                        0.0
+                    } else {
+                        last_sample
+                    }
+                }
+            };
+            last_sample = s;
             out[i * 4..(i + 1) * 4].copy_from_slice(&s.to_le_bytes());
         }
         samples_needed * 4
@@ -567,9 +580,9 @@ pub async fn spawn_pulse_audio(
         sample_spec: spec,
         channel_map: pa::ChannelMap::mono(),
         buffer_attr: pa::stream::BufferAttr {
-            max_length: 120 * BYTES_PER_MS,
-            target_length: 40 * BYTES_PER_MS,
-            pre_buffering: 20 * BYTES_PER_MS,
+            max_length: 160 * BYTES_PER_MS,
+            target_length: 60 * BYTES_PER_MS,
+            pre_buffering: 40 * BYTES_PER_MS,
             minimum_request_length: 20 * BYTES_PER_MS,
             ..Default::default()
         },

@@ -488,8 +488,12 @@ async fn run_audio_call(
                 }
             }
             _ = playout_tick.tick() => {
+                if !jitter.is_primed() && !jitter.ready_to_prime() {
+                    render_ref.fill(0.0);
+                    continue;
+                }
                 let pkt = jitter.pop();
-                if pkt.is_none() && jitter.is_primed() {
+                if pkt.is_none() {
                     plc_frames += 1;
                 }
                 if dec.decode_float(pkt.as_deref(), &mut decoded_pcm).is_ok() {
@@ -849,13 +853,12 @@ pub async fn run_video_call(
                             let kf_ack = pending_kf_ack.take().map(|(id, mask, _)| (id, mask));
                             let video_payload_len = chunk.data.len();
                             let pkt = InnerPacket::Media(MediaDatagram {
-                                seq,
+                                seq: 0,
                                 audio: None,
                                 video_chunk: Some(chunk),
                                 video_is_keyframe: false,
                                 keyframe_ack: kf_ack,
                             });
-                            seq = seq.wrapping_add(1);
                             if let Ok(sent) = peer.send_packet(&pkt).await {
                                 let wire_bytes = WirePacer::estimate_udp_wire_bytes(sent);
                                 let _ = pacer.try_consume_video(wire_bytes);
@@ -1092,6 +1095,10 @@ pub async fn run_video_call(
                 }
             }
             _ = playout_tick.tick() => {
+                if !jitter.is_primed() && !jitter.ready_to_prime() {
+                    render_ref.fill(0.0);
+                    continue;
+                }
                 let pkt = jitter.pop();
                 if audio_dec.decode_float(pkt.as_deref(), &mut decoded_pcm).is_ok() {
                     render_ref.copy_from_slice(&decoded_pcm);
@@ -1182,6 +1189,7 @@ pub async fn run_video_call(
                 };
                 let video_payload_len = video_chunk.as_ref().map_or(0, |c| c.data.len());
 
+                let has_audio = audio_opt.is_some();
                 let pkt = InnerPacket::Media(MediaDatagram {
                     seq,
                     audio: audio_opt,
@@ -1189,7 +1197,9 @@ pub async fn run_video_call(
                     video_is_keyframe,
                     keyframe_ack: kf_ack,
                 });
-                seq = seq.wrapping_add(1);
+                if has_audio {
+                    seq = seq.wrapping_add(1);
+                }
                 if let Ok(sent) = peer.send_packet(&pkt).await {
                     let wire_bytes = WirePacer::estimate_udp_wire_bytes(sent);
                     pacer.consume_audio(wire_bytes);
@@ -1201,7 +1211,9 @@ pub async fn run_video_call(
                     if !all_dtx {
                         last_speech_audio_tx = last_tx;
                     }
-                    stats.audio_tx_frames += 1;
+                    if has_audio {
+                        stats.audio_tx_frames += 1;
+                    }
                 }
             }
             maybe_vid = video_rx.recv() => {
@@ -1269,13 +1281,12 @@ pub async fn run_video_call(
                         {
                             let video_payload_len = chunk.data.len();
                             let pkt = InnerPacket::Media(MediaDatagram {
-                                seq,
+                                seq: 0,
                                 audio: None,
                                 video_chunk: Some(chunk),
                                 video_is_keyframe: false,
                                 keyframe_ack: None,
                             });
-                            seq = seq.wrapping_add(1);
                             if let Ok(sent) = peer.send_packet(&pkt).await {
                                 let wire_bytes = WirePacer::estimate_udp_wire_bytes(sent);
                                 let _ = pacer.try_consume_video(wire_bytes);
