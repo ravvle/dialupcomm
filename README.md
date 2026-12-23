@@ -41,8 +41,6 @@ Pushing a version tag (`v*`) or manually triggering the `Release` GitHub Actions
 
 - `x86_64-unknown-linux-gnu`
 - `aarch64-unknown-linux-gnu`
-- `armv7-unknown-linux-gnueabihf`
-- `riscv64gc-unknown-linux-gnu`
 
-and publishes `.tar.gz` archives alongside `SHA256SUMS.txt` to a GitHub Release.
+and publishes `.tar.gz` archives alongside `SHA256SUMS.txt` to a GitHub Release. (`armv7` and `riscv64gc` are currently omitted because `nanocodec-dsp` 0.14.0 fails to compile on architectures other than `x86_64`, `aarch64`, and `wasm32`.)
 

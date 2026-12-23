@@ -33,7 +33,7 @@ Always benchmark codec/AEC3 performance in `--release`.
 - `src/protocol.rs` — `InnerPacket` (`Media`, `KeyframeChunk`, `KeyframeAck`, `Control`, `ChatMessage`, `ChatAck`) with compact 1-byte `kind | flags` header, `MediaDatagram` (optional audio, piggybacked keyframe chunks & ACKs, compact 3 B video sub-header), `chunk_p_frame`, `KeyframeReassembler`, `VideoReassembler`, `MAX_DATAGRAM_PAYLOAD = 480`, `MAX_CHAT_TEXT_BYTES = 400`, and overhead constants (`IP_UDP_OVERHEAD_BYTES = 28`, `ESTIMATED_OVERHEAD_BYTES = 47`).
 - `src/pacer.rs` — `WirePacer` token bucket (27 kbps wire cap, 800 B max burst, `estimate_udp_wire_bytes` `+28 B` vs `estimate_datagram_wire_bytes` `+47 B`) and `VideoBitrateController` (closed-loop 6–24 kbps adaptive video target, `SAFETY_MARGIN_BPS = 300`, `0.95` stall backoff).
 - `src/transport.rs` — `PeerListener` / `PeerConnection` (`snow` `Noise_XX_25519_ChaChaPoly_BLAKE2s` over `tokio::net::UdpSocket`) with 3 B data header (`[0x02][nonce_lo16 BE]`), 16-bit nonce reconstruction + decrypt-first 64-packet anti-replay window, and `PliRateLimiter`.
-- `.github/workflows/release.yml` — GitHub Actions workflow that runs `cargo test --release --locked`, cross-compiles Linux release binaries (`x86_64`, `aarch64`, `armv7`, `riscv64gc`, glibc 2.31+) via `cargo-zigbuild`, generates `SHA256SUMS.txt`, and publishes to a GitHub Release on `v*` tags or manual `workflow_dispatch`.
+- `.github/workflows/release.yml` — GitHub Actions workflow that runs `cargo test --release --locked`, cross-compiles Linux release binaries (`x86_64`, `aarch64`, glibc 2.31+) via `cargo-zigbuild`, generates `SHA256SUMS.txt`, and publishes to a GitHub Release on `v*` tags or manual `workflow_dispatch`.
 
 ## Key Invariants
 
