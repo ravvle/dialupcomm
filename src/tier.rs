@@ -288,7 +288,7 @@ impl BandwidthTier {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VideoEncoderPreset {
-    /// Exact tuned V.90 dialup configuration (`slower` + exhaustive overrides + noise-skip).
+    /// Exact tuned V.90 dialup configuration (`veryslow` + exhaustive overrides + noise-skip).
     DialupExhaustive,
     /// Standard `nanocodec` speed preset name (`medium`, `fast`, `faster`).
     Standard(&'static str),

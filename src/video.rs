@@ -1,10 +1,9 @@
+use std::num::NonZeroU32;
 use std::time::{Duration, Instant};
 
-use kodecs_v4l::buffer::Type as V4lBufType;
 use kodecs_v4l::capability::Flags as V4lCapFlags;
 use kodecs_v4l::context::enum_devices as enum_v4l_devices;
 use kodecs_v4l::io::mmap::Stream as V4lStream;
-use kodecs_v4l::video::Capture as _;
 use kodecs_v4l::{Device as V4lDevice, Format as V4lFormat, FourCC};
 use nanocodec::av2::{Av2Backend, Decoder};
 use nanocodec::{
@@ -193,7 +192,7 @@ impl Av2Encoder {
     }
 
     fn dialup_exhaustive_params() -> Result<nanocodec::ParamOverrides, Box<dyn std::error::Error>> {
-        let mut params = preset_params(Codec::Av2, 1, "slower")?;
+        let mut params = preset_params(Codec::Av2, 1, "veryslow")?;
         // Exhaustive partition & RD search
         params.set("planner.inter_min_log2", 3.0);
         params.set("planner.rd_split_deeper", 3.0);
@@ -1624,8 +1623,7 @@ pub fn list_cameras() -> Vec<CameraDevice> {
         if let Ok(dev) = V4lDevice::with_path(node.path())
             && let Ok(caps) = dev.query_caps()
             && caps.capabilities.contains(V4lCapFlags::VIDEO_CAPTURE)
-            && let Ok(formats) = dev.enum_formats()
-            && formats.iter().any(|f| is_supported_v4l_format(f.fourcc))
+            && dev.formats().flatten().any(|f| is_supported_v4l_format(f.fourcc))
         {
             let name = node
                 .name()
@@ -1855,10 +1853,7 @@ pub fn spawn_v4l_capture_handle_with_config(
     cfg: VideoCaptureConfig,
 ) -> Result<(mpsc::Receiver<Yuv420Frame>, std::thread::JoinHandle<()>), Box<dyn std::error::Error + Send + Sync>> {
     let dev = V4lDevice::with_path(device_path)?;
-    let available: Vec<FourCC> = dev
-        .enum_formats()
-        .map(|descs| descs.into_iter().map(|d| d.fourcc).collect())
-        .unwrap_or_default();
+    let available: Vec<FourCC> = dev.formats().flatten().map(|d| d.fourcc).collect();
     let preferred = pick_preferred_v4l_format(&available).unwrap_or_else(|| FourCC::new(b"YUYV"));
     let req_w = cfg.dst_w.max(640) as u32;
     let req_h = cfg.dst_h.max(480) as u32;
@@ -1880,9 +1875,8 @@ pub fn spawn_v4l_capture_handle_with_config(
     let (dst_w, dst_h) = clamp_capture_target(width, height, max_w, max_h);
     let use_avg = cfg.use_frame_averager;
     let use_denoise = cfg.use_temporal_denoiser;
-    let mut stream = V4lStream::with_buffers(&dev, V4lBufType::VideoCapture, 2)?
-        .start()
-        .map_err(|(err, _)| err)?;
+    let mut stream =
+        V4lStream::new(&dev, NonZeroU32::new(2).unwrap(), Some(Duration::from_millis(500)))?;
 
     let (tx, rx) = mpsc::channel::<Yuv420Frame>(2);
     let min_interval = Duration::from_millis((1000 / cfg.fps.max(1)) as u64);
@@ -1898,7 +1892,7 @@ pub fn spawn_v4l_capture_handle_with_config(
                 if tx.is_closed() {
                     break;
                 }
-                let Ok((buf, meta)) = stream.next_frame() else {
+                let Ok((raw, _meta)) = stream.next_frame() else {
                     std::thread::sleep(Duration::from_millis(20));
                     continue;
                 };
@@ -1910,8 +1904,6 @@ pub fn spawn_v4l_capture_handle_with_config(
                 } else if elapsed < min_interval || tx.capacity() == 0 {
                     continue;
                 }
-                let len = (meta.bytesused as usize).min(buf.len());
-                let raw = &buf[..len];
 
                 let maybe_frame = match pixel_fmt {
                     V4lPixelFormat::Yuyv => Some(packed_422_to_yuv420_scaled(

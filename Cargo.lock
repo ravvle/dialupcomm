@@ -1649,9 +1649,9 @@ checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 
 [[package]]
 name = "kodecs-v4l"
-version = "0.3.2"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c21e4fd03a0e417ddfad7a36bb0da1db851dddea51b7bb3147b226d495012084"
+checksum = "c4fed8c70621065cb6c928a9ad33034bfc4c90c62f4690da53456e6515c24030"
 dependencies = [
  "bitflags 2.13.2",
  "libc",
@@ -1885,9 +1885,9 @@ dependencies = [
 
 [[package]]
 name = "nanocodec"
-version = "0.14.0"
+version = "0.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "142fa8ac4f39f0b29c440eea949dc8eeef0d22b5d1f3e19272b1ab1af079bc6f"
+checksum = "1dca0f5ccfeafaed2a97e9c8ab24a6f3615f75fb6f4126e9b6514593c427ea92"
 dependencies = [
  "nanocodec-av2",
  "nanocodec-common",
@@ -1897,9 +1897,9 @@ dependencies = [
 
 [[package]]
 name = "nanocodec-analysis"
-version = "0.14.0"
+version = "0.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "73227e555ce5d4e996e24951fb33fe3f61faa6697276884d4c5a1217ece2a0a3"
+checksum = "597f518ae1114eb5a3eaa5666299246457517205b595e71e9f9f11d792be42a6"
 dependencies = [
  "nanocodec-common",
  "nanocodec-dsp",
@@ -1907,9 +1907,9 @@ dependencies = [
 
 [[package]]
 name = "nanocodec-av2"
-version = "0.14.0"
+version = "0.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b5bd875be7333e8a99e60b779e90d8c7f74202f055ecdb8f1d82e7d58b03d335"
+checksum = "13b2048a6ac7d52dd19f16ef26656618c33e37921bf7e20d172b9ff768332f71"
 dependencies = [
  "nanocodec-common",
  "nanocodec-dsp",
@@ -1918,27 +1918,27 @@ dependencies = [
 
 [[package]]
 name = "nanocodec-common"
-version = "0.14.0"
+version = "0.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "43d02967d1b1e3cd89a6c13bcf4aa7cd50a87df035d81af1b0f464e6cb54a8ca"
+checksum = "d0a283aab0340106f0367b05b0bf4f8527ba6c6a6379b4b845eb8f9b377d8c74"
 dependencies = [
  "libm",
 ]
 
 [[package]]
 name = "nanocodec-dsp"
-version = "0.14.0"
+version = "0.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "35abe623318a1a77e2a99ceb5ffcd34f08f793ef9cb621e022d9bfa5dede9737"
+checksum = "eaf5e1df45f1cb408e9791e768232db7382264de15095421ee0894fcee561049"
 dependencies = [
  "nanocodec-common",
 ]
 
 [[package]]
 name = "nanocodec-encoder"
-version = "0.14.0"
+version = "0.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6223c47f3a3025a98006ca973d88e335e8b189ff0e7ab16bb4c6986e0e3e374a"
+checksum = "d32c2fbdeafe42a8a0aa432e3fb8d3508158de2c5792a66483ed9115847e120f"
 dependencies = [
  "nanocodec-analysis",
  "nanocodec-common",
@@ -1948,9 +1948,9 @@ dependencies = [
 
 [[package]]
 name = "nanocodec-rtp"
-version = "0.14.0"
+version = "0.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f3eafc4a3fc0eff02e42875829286b78bf0ea5ae0d875d9817dd51d15d84e3a5"
+checksum = "792dffc003494fa4d77169332b09e58fff4d02f055c03a5a0ab7f339b8114706"
 dependencies = [
  "nanocodec-common",
 ]
@@ -4181,15 +4181,15 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[package]]
 name = "zune-core"
-version = "0.5.5"
+version = "0.5.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3514e5fd6f1c692bc739bae3db0800e91556c305919b06c4d757f69be1da4453"
+checksum = "7a0c9618cb48dd637f299644aee840956c4e0a4c758e53740bed4f0a780c595a"
 
 [[package]]
 name = "zune-jpeg"
-version = "0.5.17"
+version = "0.5.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6eb1cee40a2340f6da285a47e41ff72a40a3a62b23ded56a1612683014489165"
+checksum = "e39092388c778273591853da532df6a144145767ed5e4f7ab7c909e1bd59ca15"
 dependencies = [
  "zune-core",
 ]
