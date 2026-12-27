@@ -249,7 +249,7 @@ impl BandwidthTier {
                 initial_video_bitrate_bps: 6_500_000,
                 min_video_bitrate_bps: 1_500_000,
                 max_video_bitrate_bps: 7_500_000,
-                video_preset: VideoEncoderPreset::Standard("faster"),
+                video_preset: VideoEncoderPreset::Standard("veryfast"),
                 keyframe_chunk_bytes: 1_150,
                 keyframe_retry_ms: 100,
                 use_frame_averager: false,
@@ -275,7 +275,7 @@ impl BandwidthTier {
                 initial_video_bitrate_bps: 25_000_000,
                 min_video_bitrate_bps: 5_000_000,
                 max_video_bitrate_bps: 48_000_000,
-                video_preset: VideoEncoderPreset::Standard("faster"),
+                video_preset: VideoEncoderPreset::Standard("veryfast"),
                 keyframe_chunk_bytes: 1_150,
                 keyframe_retry_ms: 80,
                 use_frame_averager: false,
@@ -290,7 +290,7 @@ impl BandwidthTier {
 pub enum VideoEncoderPreset {
     /// Exact tuned V.90 dialup configuration (`veryslow` + exhaustive overrides + noise-skip).
     DialupExhaustive,
-    /// Standard `nanocodec` speed preset name (`medium`, `fast`, `faster`).
+    /// Standard `nanocodec` speed preset name (`medium`, `fast`, `faster`, `veryfast`).
     Standard(&'static str),
 }
 

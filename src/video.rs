@@ -152,7 +152,7 @@ impl Av2Encoder {
             VideoEncoderPreset::DialupExhaustive => (Self::dialup_exhaustive_params()?, 3),
             VideoEncoderPreset::Standard(name) => {
                 let mut params = preset_params(Codec::Av2, 1, name)?;
-                if name == "faster" {
+                if matches!(name, "faster" | "veryfast") {
                     // Disable the least cost-effective tools on broadband tiers (`2m`/`8m`/`50m`)
                     // while keeping `cdef` and `block_log2: 4` intact.
                     params.set("av2.tcq", 0.0);
